@@ -346,36 +346,26 @@ def build_psrcat(ctx) -> None:
         else:
             ctx.plan(f"psrcat: --psrcat-tarball not found: {ctx.psrcat_tarball}")
     else:
-        home = Path.home()
-        search_dirs = ([ctx.tarball_dir] if getattr(ctx, "tarball_dir", None) else []) + [
-            ctx.src_dir, home / "Downloads", Path.cwd(),
-        ]
-        candidates: list[Path] = []
-        for d in search_dirs:
-            candidates += sorted(d.glob("psrcat_pkg*.tar.gz"))
-        # common pre-download locations not passed on the command line
-        for d in (home, home / "Desktop"):
-            if d.is_dir():
-                candidates += sorted(d.glob("psrcat_pkg*.tar.gz"))
-        desktop = home / "Desktop"
-        if desktop.is_dir():
-            candidates += sorted(desktop.glob("*/psrcat_pkg*.tar.gz"))
-        for cand in candidates:
-            if cand.is_file():
-                pkg = cand
+        # local package supplied via --tarball-dir, or already cached under $PREFIX/src
+        for d in [x for x in (getattr(ctx, "tarball_dir", None), ctx.src_dir) if x]:
+            for cand in sorted(d.glob("psrcat_pkg*.tar.gz")):
+                if cand.is_file():
+                    pkg = cand
+                    break
+            if pkg is not None:
                 break
     if pkg is None:
         url = (ctx.versions.get("PSRCAT_URL") or "").strip()
         dest = ctx.src_dir / "psrcat_pkg.tar.gz"
         if url and not ctx.offline:
-            log_info(f"psrcat: no local psrcat_pkg*.tar.gz found; fetching {url}")
+            log_info(f"psrcat: fetching {url}")
             ctx.ensure_tarball(url, dest, ctx.versions.get("PSRCAT_SHA256", ""))
             pkg = dest
     if pkg is None:
         msg = (
-            "psrcat: no psrcat_pkg*.tar.gz found. Pass --psrcat-tarball PATH or --tarball-dir DIR, "
-            "or drop it under ~/Downloads / ~/Desktop / --src-dir (in offline mode no download is "
-            "attempted) and re-run; the upstream URL can be set via PSRCAT_URL in versions.env")
+            "psrcat: no source package. Pass --psrcat-tarball PATH or put psrcat_pkg*.tar.gz "
+            "under --tarball-dir / --src-dir (online mode downloads PSRCAT_URL from versions.env "
+            "automatically; offline mode cannot download)")
         if ctx.dry_run:
             # dry-run must still print the full plan: warn instead of aborting
             log_warn(msg)

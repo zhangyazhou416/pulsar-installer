@@ -39,6 +39,34 @@ APT_PKGS = [
     "python3-dev", "python3-venv", "python3-pip", "libgsl-dev", "libglib2.0-dev",
     "libpng-dev", "libx11-dev", "unzip", "xz-utils", "ninja-build",
 ]
+
+# Build-dependency package names per package manager (same set of tools, distro names).
+_DNF_PKGS = [
+    "gcc", "gcc-c++", "make", "gcc-gfortran", "git", "wget", "curl", "ca-certificates",
+    "autoconf", "automake", "autoconf-archive", "libtool", "pkgconf-pkg-config", "m4", "patch",
+    "perl", "rsync", "python3-devel", "python3-pip", "gsl-devel", "glib2-devel",
+    "libpng-devel", "libX11-devel", "unzip", "xz", "ninja-build",
+]
+_YUM_PKGS = [("pkgconfig" if p == "pkgconf-pkg-config" else p) for p in _DNF_PKGS]
+_PACMAN_PKGS = [
+    "gcc", "make", "gcc-fortran", "git", "wget", "curl", "ca-certificates",
+    "autoconf", "automake", "autoconf-archive", "libtool", "pkgconf", "m4", "patch",
+    "perl", "rsync", "python", "python-pip", "gsl", "glib2",
+    "libpng", "libx11", "unzip", "xz", "ninja",
+]
+_ZYPPER_PKGS = [
+    "gcc", "gcc-c++", "make", "gcc-fortran", "git", "wget", "curl", "ca-certificates",
+    "autoconf", "automake", "autoconf-archive", "libtool", "pkg-config", "m4", "patch",
+    "perl", "rsync", "python3-devel", "python3-pip", "gsl-devel", "glib2-devel",
+    "libpng16-devel", "libX11-devel", "unzip", "xz", "ninja",
+]
+PKG_LISTS = {
+    "apt-get": APT_PKGS,
+    "dnf": _DNF_PKGS,
+    "yum": _YUM_PKGS,
+    "pacman": _PACMAN_PKGS,
+    "zypper": _ZYPPER_PKGS,
+}
 DISK_MIN_GB = 20
 DOWNLOAD_DELAYS = [2, 5, 10]
 
@@ -915,24 +943,47 @@ class Engine:
                 encoding="utf-8",
             )
 
-    def stage_apt_deps(self) -> None:
-        pm = None
+    @staticmethod
+    def _pkg_manager() -> str | None:
         for name in ("apt-get", "dnf", "yum", "pacman", "zypper"):
             if cmd_exists(name):
-                pm = name
-                break
-        if pm is None:
-            raise SystemExit(f"apt-deps: unrecognized package manager; install manually then --without apt-deps:\n  {' '.join(APT_PKGS)}")
-        if pm != "apt-get":
-            raise SystemExit(f"apt-deps: automatic install via {pm} not supported yet (Debian-based only); install manually then --without apt-deps:\n  {' '.join(APT_PKGS)}")
+                return name
+        return None
 
+    @staticmethod
+    def _system_install_cmds(pm: str, pkgs: list[str], sudo: list[str]) -> list[list[str]]:
+        if pm == "apt-get":
+            return [[*sudo, "apt-get", "update"], [*sudo, "apt-get", "install", "-y", *pkgs]]
+        if pm in ("dnf", "yum"):
+            return [[*sudo, pm, "install", "-y", *pkgs]]
+        if pm == "pacman":
+            return [[*sudo, "pacman", "-Sy", "--needed", "--noconfirm", *pkgs]]
+        if pm == "zypper":
+            return [[*sudo, "zypper", "--non-interactive", "install", *pkgs]]
+        raise SystemExit(f"unsupported package manager: {pm}")
+
+    def stage_apt_deps(self) -> None:
+        pm = self._pkg_manager()
+        if pm is None:
+            raise SystemExit(
+                "apt-deps: no supported package manager found (apt-get / dnf / yum / pacman / zypper). "
+                "Install the build deps manually, then re-run with --without apt-deps:\n  "
+                + " ".join(APT_PKGS))
+        pkgs = PKG_LISTS[pm]
+        log_info(f"system package manager: {pm} ({len(pkgs)} packages)")
+        if self.dry_run:
+            sudo = [] if os.geteuid() == 0 else (["sudo"] if cmd_exists("sudo") else [])
+            for c in self._system_install_cmds(pm, pkgs, sudo):
+                self.run(c)
+            return
         sudo = [] if os.geteuid() == 0 else (["sudo"] if cmd_exists("sudo") else None)
         if sudo is None:
             raise SystemExit("apt-deps: not root and no sudo available; install manually and skip with --without apt-deps")
         if not self.assume_yes and not sys.stdin.isatty():
             raise SystemExit("apt-deps: non-interactive environment detected; re-run with --yes")
-        self.run([*sudo, "apt-get", "update"], env={"DEBIAN_FRONTEND": "noninteractive"})
-        self.run([*sudo, "apt-get", "install", "-y", *APT_PKGS], env={"DEBIAN_FRONTEND": "noninteractive"})
+        env = {"DEBIAN_FRONTEND": "noninteractive"} if pm == "apt-get" else None
+        for c in self._system_install_cmds(pm, pkgs, sudo):
+            self.run(c, env=env)
 
     def stage_python_venv(self) -> None:
         if self.python_env_mode == "venv":
@@ -1291,7 +1342,8 @@ class Engine:
         if name == "preflight":
             return f"preflight|v2|prefix={self.prefix}"
         if name == "apt-deps":
-            return "apt-deps|v2|" + " ".join(APT_PKGS)
+            pm = self._pkg_manager() or "none"
+            return f"apt-deps|v3|pm={pm}|" + " ".join(PKG_LISTS.get(pm, APT_PKGS))
         if name == "python-venv":
             if self.python_env_mode == "venv":
                 penv = f"venv:{v.get('VENV_PYTHON')}"
@@ -1497,10 +1549,12 @@ class Engine:
         self.print_summary()
 
     def _confirm_apt(self) -> None:
+        pm = self._pkg_manager() or "system package manager"
+        n = len(PKG_LISTS.get(pm, APT_PKGS))
         if not sys.stdin.isatty():
-            raise SystemExit("about to install system deps via apt, but this is a non-interactive environment; add --yes")
+            raise SystemExit(f"about to install system deps via {pm}, but this is a non-interactive environment; add --yes")
         try:
-            reply = input(f"About to install {len(APT_PKGS)} system packages via apt. Continue? [y/N] ")
+            reply = input(f"About to install {n} system packages via {pm}. Continue? [y/N] ")
         except EOFError:
             raise SystemExit("installation cancelled") from None
         if reply.strip().lower() not in ("y", "yes"):
