@@ -23,7 +23,7 @@
 | pgplot | `pgplot` | git `djerius/pgplot-autotool` | ✓（失败仅告警） |
 | psrchive | `psrchive` | git `gitlab.com/pulsar-astronomy/psrchive` | |
 | dspsr | `dspsr` | git `gitlab.com/pulsar-astronomy/dspsr` | |
-| psrcat | `psrcat` | 手动 tarball（ATNF 下载链接已失效） | |
+| psrcat | `psrcat` | tarball（ATNF URL `PSRCAT_URL`；本地有包时优先本地） | |
 | presto | `presto` | git `scottransom/presto` | ✓（`--with-presto`） |
 
 ## 快速开始（在线）
@@ -33,7 +33,7 @@ python3 install_pulsar_stack.py --dry-run      # 先看完整计划（零副作�
 python3 install_pulsar_stack.py --yes          # 安装到 ~/Pulsar（默认路径）
 python3 install_pulsar_stack.py --yes --prefix /opt/pulsar   # 安装路径可改（--prefix）
 python3 install_pulsar_stack.py --with-presto  # 附带 presto
-source ~/Pulsar/env.sh                         # 配置环境（改过 --prefix 则 source 对应路径下的 env.sh）
+source ~/Pulsar/env.sh                         # 可选：env.sh 已通过 ~/.zshrc 或 ~/.bashrc 自动加载
 ```
 
 ## 离线安装
@@ -91,18 +91,20 @@ preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → te
 | `--without STAGE` | 跳过某 stage（可重复） |
 | `--only STAGES` | 只跑指定 stage（逗号分隔，如 `tempo2,psrchive`） |
 | `--pin-tempo2/psrchive/dspsr/presto REF` | 覆盖该组件的 pin |
-| `--psrcat-tarball PATH` | 指定 psrcat 源码包（ATNF 链接已失效，需手动下载） |
+| `--psrcat-tarball PATH` | 指定 psrcat 源码包（可选；否则自动在本地查找或从 `PSRCAT_URL` 下载） |
 | `--src-dir DIR` | 源码目录（默认 `$PREFIX/src`） |
 | `--offline` | 离线模式：不联网、不 apt、不 fetch，从本地预下载目录安装 |
 | `--local-repos DIR` | 离线预下载的 git 仓库目录（`tempo2/`、`psrchive/`、`dspsr/`、`pgplot-autotool/`、`tempo/`、`presto/`） |
 | `--tarball-dir DIR` | 源码包目录（`fftw-*.tar.gz`、`cfitsio-*.tar.gz`、`psrcat_pkg*.tar.gz`） |
 | `--wheel-dir DIR` | 本地 Python wheel 目录（pip/uv 使用 `--no-index --find-links`） |
 | `--python-env MODE` | Python 依赖所用的环境：`venv`（默认，创建 `$PREFIX/venv`）、`system`（用 PATH 上的 `python3`，即用户默认环境），或一个路径（python 可执行文件 / conda 环境前缀 / 已有 venv 前缀） |
+| `--no-shell-rc` | 不向 shell rc 文件（`~/.zshrc` / `~/.bashrc` / fish `config.fish`）写入自动加载钩子 |
 | `--dry-run` | 打印完整计划，零副作用 |
 | `--yes` / `-y` | 跳过 apt 确认（非交互环境必需） |
 
 ## 备注
 
+- 安装器默认会向用户 shell 的 rc 文件追加一段带标记的幂等代码块：zsh → `~/.zshrc`，bash → `~/.bashrc`，fish → `~/.config/fish/config.fish`（遵循 `$XDG_CONFIG_HOME`）；根据 `$SHELL` 自动判断，判断不了则看哪个 rc 文件已存在。该代码块让每个新 shell 自动加载 `$PREFIX/env.sh`（fish 则为 `env.fish`），装完即可直接在 PATH 中可用。安装器会同时生成 POSIX 语法的 `env.sh` 和 fish 语法的 `env.fish`。重复运行或更换 `--prefix` 会原地更新该块；加 `--no-shell-rc` 可关闭。
 - 系统 `libfftw3-dev` 只有双精度、`libcfitsio-dev` 非 reentrant，所以 fftw/cfitsio 从源码编译进 prefix。
 - dspsr 会自动应用对 psrchive ≥ 2026-05 的 API 兼容补丁（幂等，模式消失即跳过）。
 - 发现 `/usr/local/cuda` 时自动启用 dspsr 的 CUDA 支持。

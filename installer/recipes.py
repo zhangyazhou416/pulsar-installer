@@ -11,6 +11,7 @@ import platform
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .run import StageFailure, log_info, log_ok, log_warn
@@ -345,21 +346,36 @@ def build_psrcat(ctx) -> None:
         else:
             ctx.plan(f"psrcat: --psrcat-tarball not found: {ctx.psrcat_tarball}")
     else:
+        home = Path.home()
         search_dirs = ([ctx.tarball_dir] if getattr(ctx, "tarball_dir", None) else []) + [
-            ctx.src_dir, Path.home() / "Downloads", Path.cwd(),
+            ctx.src_dir, home / "Downloads", Path.cwd(),
         ]
+        candidates: list[Path] = []
         for d in search_dirs:
-            for cand in sorted(d.glob("psrcat_pkg*.tar.gz")):
-                if cand.is_file():
-                    pkg = cand
-                    break
-            if pkg is not None:
+            candidates += sorted(d.glob("psrcat_pkg*.tar.gz"))
+        # common pre-download locations not passed on the command line
+        for d in (home, home / "Desktop"):
+            if d.is_dir():
+                candidates += sorted(d.glob("psrcat_pkg*.tar.gz"))
+        desktop = home / "Desktop"
+        if desktop.is_dir():
+            candidates += sorted(desktop.glob("*/psrcat_pkg*.tar.gz"))
+        for cand in candidates:
+            if cand.is_file():
+                pkg = cand
                 break
     if pkg is None:
+        url = (ctx.versions.get("PSRCAT_URL") or "").strip()
+        dest = ctx.src_dir / "psrcat_pkg.tar.gz"
+        if url and not ctx.offline:
+            log_info(f"psrcat: no local psrcat_pkg*.tar.gz found; fetching {url}")
+            ctx.ensure_tarball(url, dest, ctx.versions.get("PSRCAT_SHA256", ""))
+            pkg = dest
+    if pkg is None:
         msg = (
-            "psrcat: no psrcat_pkg*.tar.gz found. ATNF's download URL is dead; download the "
-            "source package manually from https://www.atnf.csiro.au/research/pulsar/psrcat/, "
-            "pass it via --psrcat-tarball PATH, or drop it under ~/Downloads / --src-dir and re-run")
+            "psrcat: no psrcat_pkg*.tar.gz found. Pass --psrcat-tarball PATH or --tarball-dir DIR, "
+            "or drop it under ~/Downloads / ~/Desktop / --src-dir (in offline mode no download is "
+            "attempted) and re-run; the upstream URL can be set via PSRCAT_URL in versions.env")
         if ctx.dry_run:
             # dry-run must still print the full plan: warn instead of aborting
             log_warn(msg)
@@ -375,8 +391,19 @@ def build_psrcat(ctx) -> None:
 
     shutil.rmtree(root, ignore_errors=True)
     ctx.archive_install(pkg, root)
-    ctx.run(["gcc", "-fcommon", "-O2", "-o", "psrcat", *[str(p) for p in sorted(root.glob("*.c"))], "-lm"],
-            cwd=root)
+    # compile the .c files in parallel (gcc compiles multiple sources sequentially in one call)
+    sources = sorted(root.glob("*.c"))
+    def _compile(c: Path) -> Path:
+        obj = c.with_suffix(".o")
+        ctx.run(["gcc", "-fcommon", "-O2", "-c", str(c), "-o", str(obj)], cwd=root)
+        return obj
+    workers = max(1, min(ctx.jobs, len(sources)))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            objects = list(pool.map(_compile, sources))
+    else:
+        objects = [_compile(c) for c in sources]
+    ctx.run(["gcc", "-O2", "-o", "psrcat", *[str(o) for o in objects], "-lm"], cwd=root)
     bin_.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(root / "psrcat", bin_)
     os.chmod(bin_, 0o755)
@@ -413,7 +440,7 @@ def build_presto(ctx) -> None:
         log_warn("presto: meson setup failed (the most common cause is an upstream build that hard-requires PGPLOT)")
         log_warn("        skipping PRESTO; tempo2/psrchive/dspsr/psrcat are unaffected.")
         raise StageFailure("presto meson setup failed")
-    ctx.run([meson_bin, "compile", "-C", "build"], cwd=src)
+    ctx.run([meson_bin, "compile", "-C", "build", "-j", str(ctx.jobs)], cwd=src)
     ctx.run([meson_bin, "install", "-C", "build"], cwd=src)
     # Python bindings (non-fatal)
     try:

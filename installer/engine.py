@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -98,6 +99,8 @@ class Engine:
         p.add_argument("--dry-run", action="store_true")
         p.add_argument("--yes", "-y", dest="assume_yes", action="store_true")
         p.add_argument("--no-color", action="store_true")
+        p.add_argument("--no-shell-rc", action="store_true",
+                       help="do not add the auto-source hook for env.sh to ~/.zshrc or ~/.bashrc")
         a = p.parse_args(argv)
 
         self.prefix = Path(os.path.expanduser(a.prefix))
@@ -112,6 +115,8 @@ class Engine:
         self.dry_run = a.dry_run
         self.assume_yes = a.assume_yes
         self.no_color = a.no_color
+        self.no_shell_rc = a.no_shell_rc
+        self.shell_rc_path: Path | None = None
         self.offline = a.offline
         self.python_env = a.python_env or "venv"
         self.python_env_mode = "venv"
@@ -134,6 +139,8 @@ class Engine:
         self.prefix = self._abspath(self.prefix)
         self.src_dir = self._abspath(Path(os.path.expanduser(a.src_dir))) if a.src_dir else self.prefix / "src"
         self.env_file = self._abspath(Path(os.path.expanduser(a.env_file))) if a.env_file else self.prefix / "env.sh"
+        self.env_fish_file = self.env_file.with_suffix(".fish")
+        self.shell_kind = "posix"
         self.log_dir = self.prefix / "logs"
         self.stack_dir = self.prefix / ".stack"
         self.versions_env_path = Path(__file__).resolve().parent.parent / "versions.env"
@@ -289,6 +296,49 @@ class Engine:
         r = subprocess.run(["git", *args], capture_output=True, text=True)
         return r.stdout if r.returncode == 0 else None
 
+    def _git_stream(self, args: list[str]) -> int:
+        """Run git with live output (clone/fetch progress) streamed to stderr and the stage log."""
+        if self.dry_run:
+            self.plan("git " + " ".join(shlex.quote(a) for a in args))
+            return 0
+        proc = subprocess.Popen(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert proc.stdout is not None
+        tty = sys.stderr.isatty()
+        wrote_inline = False
+
+        def show(text: str) -> None:
+            nonlocal wrote_inline
+            if self._stage_log is not None:
+                self._stage_log.write(text + "\n")
+                self._stage_log.flush()
+            if tty:
+                sys.stderr.write(f"\r  {text}\x1b[K")
+                sys.stderr.flush()
+                wrote_inline = True
+            else:
+                print(f"  {text}", file=sys.stderr)
+
+        buf = ""
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf += chunk.decode("utf-8", "replace")
+            # git progress updates are separated by \r, messages by \n
+            parts = re.split(r"[\r\n]", buf)
+            buf = parts.pop()
+            for part in parts:
+                text = part.strip()
+                if text:
+                    show(text)
+        text = buf.strip()
+        if text:
+            show(text)
+        if tty and wrote_inline:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        return proc.wait()
+
     def run_bootstrap(self, src: Path) -> None:
         if self.dry_run and not src.is_dir():
             self._plan_cmd(["./bootstrap"], cwd=src)
@@ -348,7 +398,7 @@ class Engine:
         dest, ref = info
         if not (dest / ".git").is_dir():
             return
-        if self._git(["-C", str(dest), "fetch", "--all", "--tags", "--prune"]) != 0:
+        if self._git_stream(["-C", str(dest), "fetch", "--all", "--tags", "--prune", "--progress"]) != 0:
             log_warn(f"git fetch failed (offline?); continuing with the local objects in {dest}")
         if self.is_moving_ref(ref):
             self._checkout_moving_ref(dest, ref)
@@ -368,6 +418,32 @@ class Engine:
             if m:
                 out.append(m.group(1))
         return out
+
+    def _missing_submodules(self, repo: Path) -> list[str]:
+        """Recursively list submodule paths (from .gitmodules) that are missing or empty."""
+        missing: list[str] = []
+        for rel in self._submodule_paths(repo):
+            sub = repo / rel
+            if not sub.is_dir() or not any(sub.iterdir()):
+                missing.append(rel)
+            else:
+                missing.extend(f"{rel}/{m}" for m in self._missing_submodules(sub))
+        return missing
+
+    def _update_submodules(self, dest: Path, label: str) -> None:
+        """Populate git submodules (online mode) — psrchive/dspsr need .build-commons, Util/meal, ..."""
+        if not (dest / ".gitmodules").is_file():
+            return
+        log_info(f"{label}: initializing git submodules (recursive) ...")
+        if self._git_stream(["-C", str(dest), "submodule", "update", "--init", "--recursive"]) != 0:
+            raise StageFailure(
+                f"{label}: git submodule update failed. If GitHub/GitLab is unreachable, "
+                "pre-download the repo with submodules checked out "
+                "(git submodule update --init --recursive) and install with "
+                "--offline --local-repos DIR")
+        missing = self._missing_submodules(dest)
+        if missing:
+            raise StageFailure(f"{label}: submodules still missing after update: {' '.join(missing)}")
 
     def _copy_local_submodules(self, src_repo: Path, dest: Path) -> None:
         """A local clone does not carry submodule working trees (e.g. psrchive/dspsr
@@ -411,20 +487,25 @@ class Engine:
                 shutil.rmtree(dest, ignore_errors=True)
             dest.parent.mkdir(parents=True, exist_ok=True)
             log_info(f"offline: cloning {label} from local repo: {local}")
-            if self._git(["clone", str(local), str(dest)]) != 0:
+            if self._git_stream(["clone", "--progress", str(local), str(dest)]) != 0:
                 raise StageFailure(f"offline local clone failed: {local} -> {dest}")
             self._copy_local_submodules(local, dest)
         else:
             log_info(f"reusing existing repo: {dest} (offline: no fetch)")
         if self.is_moving_ref(ref):
             self._checkout_moving_ref(dest, ref)
-            return
-        if self._git(["-C", str(dest), "checkout", "-f", ref]) != 0:
+        elif self._git(["-C", str(dest), "checkout", "-f", ref]) != 0:
             head = self.resolve_repo_ref(dest, "HEAD")
             log_warn(
                 f"offline: pinned ref '{ref}' for {label} is not available in the local repo "
                 f"(nothing was fetched); keeping the local checkout at {head}. "
                 f"Pass --pin-{label.split(' ')[0]} <local ref> to select another commit.")
+        missing = self._missing_submodules(dest)
+        if missing:
+            raise StageFailure(
+                f"offline: {label} is missing submodule content: {' '.join(missing)}. "
+                "The pre-downloaded repo must have its submodules checked out "
+                "(git submodule update --init --recursive) so the installer can copy them.")
 
     def ensure_repo(self, dest: Path, url: str, mirror: str, ref: str, label: str) -> None:
         if self.dry_run:
@@ -447,23 +528,24 @@ class Engine:
                 shutil.rmtree(dest, ignore_errors=True)
             dest.parent.mkdir(parents=True, exist_ok=True)
             log_info(f"cloning {label}: {url}")
-            if self._git(["clone", url, str(dest)]) != 0:
+            if self._git_stream(["clone", "--progress", url, str(dest)]) != 0:
                 if mirror:
                     log_warn(f"primary clone failed, trying mirror: {mirror}")
                     shutil.rmtree(dest, ignore_errors=True)
-                    if self._git(["clone", mirror, str(dest)]) != 0:
+                    if self._git_stream(["clone", "--progress", mirror, str(dest)]) != 0:
                         raise StageFailure(f"mirror clone failed too: {mirror}")
                 else:
                     raise StageFailure(f"clone failed and no mirror configured: {url}")
         else:
             log_info(f"reusing existing repo: {dest}")
-            if self._git(["-C", str(dest), "fetch", "--all", "--tags", "--prune"]) != 0:
+            if self._git_stream(["-C", str(dest), "fetch", "--all", "--tags", "--prune", "--progress"]) != 0:
                 log_warn("git fetch failed (offline?); continuing with the local objects")
         if self.is_moving_ref(ref):
             self._checkout_moving_ref(dest, ref)
         else:
             if self._git(["-C", str(dest), "checkout", "-f", ref]) != 0:
                 raise StageFailure(f"checkout failed: {ref}")
+        self._update_submodules(dest, label)
 
     def resolve_repo_ref(self, dest: Path, ref: str) -> str:
         if self.dry_run:
@@ -501,6 +583,28 @@ class Engine:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
+
+    @staticmethod
+    def _is_tar_gz(name: str) -> bool:
+        if name.endswith(".part"):
+            name = name[:-5]
+        return name.endswith((".tar.gz", ".tgz"))
+
+    @staticmethod
+    def _archive_error(path: Path) -> str | None:
+        """Return an error string if a .tar.gz is truncated/corrupt, else None."""
+        if not Engine._is_tar_gz(path.name):
+            return None
+        try:
+            # stream-decompress the whole gzip stream: catches truncation + CRC errors
+            with gzip.open(path, "rb") as gz:
+                while gz.read(1 << 20):
+                    pass
+            with tarfile.open(path, "r:gz") as tf:
+                tf.getmembers()
+        except (EOFError, OSError, tarfile.TarError) as e:
+            return f"{type(e).__name__}: {e}"
+        return None
 
     def _tarball_search_dirs(self) -> list[Path]:
         dirs: list[Path] = []
@@ -548,6 +652,14 @@ class Engine:
                         "(offline: cannot re-download; fix the local file or pin)")
                 log_warn(f"{dest.name}: sha256 mismatch (expected {expected[:12]}…, got {actual[:12]}…); re-downloading")
                 dest.unlink()
+        if dest.is_file():
+            err = self._archive_error(dest)
+            if err:
+                if self.offline:
+                    raise StageFailure(
+                        f"offline: cached {dest} is corrupt/truncated ({err}); delete it and re-copy a good archive")
+                log_warn(f"cached {dest.name} is corrupt/truncated ({err}); deleting and re-downloading")
+                dest.unlink()
         if not dest.is_file():
             if self.offline:
                 src = self._find_local_tarball(dest.name)
@@ -560,6 +672,9 @@ class Engine:
                     actual = self._sha256(src)
                     if actual != expected:
                         raise StageFailure(f"sha256 mismatch for {src}: expected {expected}, got {actual}")
+                err = self._archive_error(src)
+                if err:
+                    raise StageFailure(f"offline: {src} is corrupt/truncated ({err}); re-download it")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dest)
                 log_ok(f"offline: copied {src} → {dest}")
@@ -581,17 +696,19 @@ class Engine:
             try:
                 with urllib.request.urlopen(req, timeout=3600) as r, open(part, "wb") as f:
                     shutil.copyfileobj(r, f)
+                    written = f.tell()
+                    clen = r.headers.get("Content-Length")
+                if clen and clen.strip().isdigit() and written != int(clen):
+                    raise IOError(f"truncated download: got {written} of {clen} bytes")
                 if expected:
                     actual = self._sha256(part)
                     if actual != expected:
-                        part.unlink(missing_ok=True)
-                        raise StageFailure(
-                            f"sha256 mismatch for {dest.name}: expected {expected}, got {actual}"
-                        )
+                        raise IOError(f"sha256 mismatch: expected {expected}, got {actual}")
+                err = self._archive_error(part)
+                if err:
+                    raise IOError(f"corrupt/truncated archive: {err}")
                 part.replace(dest)
                 return
-            except StageFailure:
-                raise
             except Exception as e:  # noqa: BLE001
                 log_warn(f"download failed: {e}")
                 part.unlink(missing_ok=True)
@@ -605,13 +722,20 @@ class Engine:
         if self.dry_run:
             self.plan(f"extract {archive} → {dest}")
             return
+        self.src_dir.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(dir=self.src_dir, prefix=".extract."))
         try:
-            with tarfile.open(archive, "r:gz") as tf:
-                try:
-                    tf.extractall(tmp, filter="data")
-                except TypeError:  # py < 3.12
-                    tf.extractall(tmp)
+            try:
+                with tarfile.open(archive, "r:gz") as tf:
+                    try:
+                        tf.extractall(tmp, filter="data")
+                    except TypeError:  # py < 3.12
+                        tf.extractall(tmp)
+            except (tarfile.TarError, EOFError, OSError) as e:
+                raise StageFailure(
+                    f"failed to extract {archive}: {e} "
+                    f"(the archive may be truncated/corrupt; delete it and re-run)"
+                ) from e
             tops = sorted(tmp.iterdir())
             dest.mkdir(parents=True, exist_ok=True)
             if len(tops) == 1 and tops[0].is_dir() and not tops[0].is_symlink():
@@ -987,6 +1111,43 @@ class Engine:
         log_ok(f"stack lockfile: {out}")
 
     # ------------------------------------------------------------------ env.sh
+    def env_fish_body(self) -> str:
+        """Fish-syntax equivalent of env.sh (fish cannot source POSIX sh)."""
+        L: list[str] = []
+        p = str(self.prefix)
+        L.append(f"# Generated by install_pulsar_stack.py at {now_utc()}")
+        L.append(f"# Usage (fish): source {self.env_fish_file}")
+        L.append(f'set -gx PULSAR_PREFIX "{p}"')
+        L.append('set -gx PSRSOFT_DIR "$PULSAR_PREFIX"')
+        L.append(f"for p in {' '.join(recipes.COMPONENT_SUBDIRS)}")
+        L.append('    if test -d "$PULSAR_PREFIX/$p/bin"; set -gx PATH "$PULSAR_PREFIX/$p/bin" $PATH; end')
+        L.append('    if test -d "$PULSAR_PREFIX/$p/lib"; set -gx LD_LIBRARY_PATH "$PULSAR_PREFIX/$p/lib" $LD_LIBRARY_PATH; end')
+        L.append('    if test -d "$PULSAR_PREFIX/$p/lib/pkgconfig"; set -gx PKG_CONFIG_PATH "$PULSAR_PREFIX/$p/lib/pkgconfig" $PKG_CONFIG_PATH; end')
+        L.append("end")
+        if self.python_env_mode == "venv":
+            L.append('if test -d "$PULSAR_PREFIX/venv/bin"; set -gx PATH "$PULSAR_PREFIX/venv/bin" $PATH; end')
+            L.append('set -gx PULSAR_PYTHON "$PULSAR_PREFIX/venv/bin/python"')
+        else:
+            py_bin = str(self.python_exe().parent)
+            L.append(f'if test -d "{py_bin}"; set -gx PATH "{py_bin}" $PATH; end')
+            L.append(f'set -gx PULSAR_PYTHON "{self.python_exe()}"')
+        L.append("if test -d /usr/local/cuda")
+        L.append('    set -q CUDA_HOME; or set -gx CUDA_HOME /usr/local/cuda')
+        L.append('    if test -d "$CUDA_HOME/bin"; set -gx PATH "$CUDA_HOME/bin" $PATH; end')
+        L.append('    if test -d "$CUDA_HOME/lib64"; set -gx LD_LIBRARY_PATH "$CUDA_HOME/lib64" $LD_LIBRARY_PATH; end')
+        L.append('    if test -d "$CUDA_HOME/lib64/pkgconfig"; set -gx PKG_CONFIG_PATH "$CUDA_HOME/lib64/pkgconfig" $PKG_CONFIG_PATH; end')
+        L.append("end")
+        L.append('set -gx TEMPO2 "$PULSAR_PREFIX/tempo2"')
+        L.append('set -gx TEMPO "$PULSAR_PREFIX/tempo"')
+        L.append('set -gx PSRCAT_FILE "$PULSAR_PREFIX/psrcat/psrcat.db"')
+        L.append('set -gx PGPLOT_DIR "$PULSAR_PREFIX/pgplot"')
+        L.append("set -gx PGPLOT_DEV /xwindow")
+        if self.python_env_mode == "venv":
+            L.append('# Activate Python as needed: source "$PULSAR_PREFIX/venv/bin/activate.fish"')
+        else:
+            L.append(f"# Python environment in use: {self.python_exe()}")
+        return "\n".join(L) + "\n"
+
     def env_sh_body(self) -> str:
         L: list[str] = []
         L.append(f"# Generated by install_pulsar_stack.py at {now_utc()}")
@@ -1024,16 +1185,92 @@ class Engine:
             L.append(f'# Python environment in use: {self.python_exe()}')
         return "\n".join(L) + "\n"
 
+    _RC_BEGIN = "# >>> pulsar-stack (install_pulsar_stack.py) >>>"
+    _RC_END = "# <<< pulsar-stack (install_pulsar_stack.py) <<<"
+
+    def _detect_shell_rc(self) -> Path:
+        """Pick the user's shell rc from $SHELL: ~/.zshrc, ~/.bashrc or fish config.fish."""
+        shell = os.environ.get("SHELL", "")
+        name = Path(shell).name if shell else ""
+        home = Path.home()
+        if name == "fish":
+            self.shell_kind = "fish"
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            cfg = Path(xdg) if xdg else home / ".config"
+            return cfg / "fish/config.fish"
+        self.shell_kind = "posix"
+        if name == "zsh":
+            return home / ".zshrc"
+        if name == "bash":
+            return home / ".bashrc"
+        if (home / ".zshrc").is_file() and not (home / ".bashrc").is_file():
+            return home / ".zshrc"
+        return home / ".bashrc"
+
+    @staticmethod
+    def _display_path(p: Path) -> str:
+        try:
+            return "$HOME/" + str(p.relative_to(Path.home()))
+        except ValueError:
+            return str(p)
+
+    def install_shell_hook(self) -> None:
+        """Add an idempotent block to the user's shell rc so env is sourced automatically."""
+        if self.no_shell_rc:
+            return
+        rc = self.shell_rc_path or self._detect_shell_rc()
+        self.shell_rc_path = rc
+        if self.shell_kind == "fish":
+            target = self._display_path(self.env_fish_file)
+            block = (
+                f"{self._RC_BEGIN}\n"
+                f'if test -f "{target}"; source "{target}"; end\n'
+                f"{self._RC_END}\n"
+            )
+        else:
+            target = self._display_path(self.env_file)
+            block = (
+                f"{self._RC_BEGIN}\n"
+                f'if [ -f "{target}" ]; then source "{target}"; fi\n'
+                f"{self._RC_END}\n"
+            )
+        if self.dry_run:
+            self.plan(f"add auto-source hook to {self._abbrev(str(rc))}:\n"
+                      f"      {C_DIM}│{C_RESET} source {target}")
+            return
+        existing = rc.read_text(encoding="utf-8") if rc.is_file() else ""
+        start = existing.find(self._RC_BEGIN)
+        end = existing.find(self._RC_END)
+        if start != -1 and end != -1 and end > start:
+            end += len(self._RC_END)
+            if existing[end:end + 1] == "\n":
+                end += 1
+            new_text = existing[:start] + block + existing[end:]
+        else:
+            sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            new_text = existing + sep + ("\n" if existing else "") + block
+        if new_text == existing:
+            log_info(f"shell hook already up to date: {rc}")
+            return
+        rc.parent.mkdir(parents=True, exist_ok=True)
+        rc.write_text(new_text, encoding="utf-8")
+        log_ok(f"shell hook: {rc} will source {target} on every new shell")
+
     def write_env_file(self) -> None:
         if self.dry_run:
             self.plan(f"write env file {self.env_file}:")
             for line in self.env_sh_body().splitlines():
                 print(f"      {C_DIM}│{C_RESET} {line}", file=sys.stderr)
+            self.plan(f"write fish env file {self.env_fish_file}")
+            self.install_shell_hook()
             return
         self.env_file.parent.mkdir(parents=True, exist_ok=True)
         self.env_file.write_text(self.env_sh_body(), encoding="utf-8")
         os.chmod(self.env_file, 0o644)
-        log_ok(f"env file: {self.env_file} (ready after sourcing)")
+        self.env_fish_file.write_text(self.env_fish_body(), encoding="utf-8")
+        os.chmod(self.env_fish_file, 0o644)
+        log_ok(f"env file: {self.env_file} (+ {self.env_fish_file.name} for fish)")
+        self.install_shell_hook()
 
     # ------------------------------------------------------------------ stage framework
     def stage_mode(self, name: str) -> str:
@@ -1206,7 +1443,16 @@ class Engine:
             print(f"{'-' * 22} {'-' * 6} {'-' * 42} {'-' * 4}", file=sys.stderr)
             for c in self._selfcheck:
                 print(f"{c['component']:<22} {'yes' if c['available'] else 'no':<6} {c['version'] or '':<42} {self._abbrev(c['path'] or '')}", file=sys.stderr)
-        print(f"\nsource {self.env_file} before use", file=sys.stderr)
+        print(f"\n{C_BOLD}>>> REMINDER: activate the environment in your CURRENT shell{C_RESET}", file=sys.stderr)
+        if self.no_shell_rc:
+            print(f"    source {self.env_file}", file=sys.stderr)
+        else:
+            rc = self.shell_rc_path or self._detect_shell_rc()
+            env_target = self.env_fish_file if self.shell_kind == "fish" else self.env_file
+            print(f"    source {self._display_path(rc)}    # hook was added to {rc}", file=sys.stderr)
+            print(f"    # or open a new terminal; or directly: source {env_target}", file=sys.stderr)
+        if self.dry_run:
+            print("    (dry-run: the hook will be written when you run for real)", file=sys.stderr)
 
     # ------------------------------------------------------------------ main
     def run_all(self) -> None:

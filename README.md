@@ -23,7 +23,7 @@ English | [简体中文](README.zh-CN.md)
 | pgplot | `pgplot` | git `djerius/pgplot-autotool` | ✓ (failure only warns) |
 | psrchive | `psrchive` | git `gitlab.com/pulsar-astronomy/psrchive` | |
 | dspsr | `dspsr` | git `gitlab.com/pulsar-astronomy/dspsr` | |
-| psrcat | `psrcat` | manual tarball (ATNF download link is dead) | |
+| psrcat | `psrcat` | tarball from ATNF URL (`PSRCAT_URL`; local file takes precedence) | |
 | presto | `presto` | git `scottransom/presto` | ✓ (`--with-presto`) |
 
 ## Quick start (online)
@@ -33,7 +33,7 @@ python3 install_pulsar_stack.py --dry-run      # show the full plan (no side eff
 python3 install_pulsar_stack.py --yes          # install into ~/Pulsar (default)
 python3 install_pulsar_stack.py --yes --prefix /opt/pulsar   # install path is configurable (--prefix)
 python3 install_pulsar_stack.py --with-presto  # also build presto
-source ~/Pulsar/env.sh                         # configure the environment (adjust path if --prefix was changed)
+source ~/Pulsar/env.sh                         # optional: env.sh is auto-sourced via ~/.zshrc or ~/.bashrc
 ```
 
 ## Offline install
@@ -91,18 +91,20 @@ preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → te
 | `--without STAGE` | Skip a stage (repeatable) |
 | `--only STAGES` | Run only the given stages (comma-separated, e.g. `tempo2,psrchive`) |
 | `--pin-tempo2/psrchive/dspsr/presto REF` | Override a component pin |
-| `--psrcat-tarball PATH` | Path to the psrcat source package (ATNF link is dead; download manually) |
+| `--psrcat-tarball PATH` | Path to the psrcat source package (optional; otherwise found locally or downloaded from `PSRCAT_URL`) |
 | `--src-dir DIR` | Source directory (default `$PREFIX/src`) |
 | `--offline` | Offline mode: no network, no apt, no fetch; install from local pre-downloaded dirs |
 | `--local-repos DIR` | Offline: directory of pre-cloned git repos (`tempo2/`, `psrchive/`, `dspsr/`, `pgplot-autotool/`, `tempo/`, `presto/`) |
 | `--tarball-dir DIR` | Directory of source tarballs (`fftw-*.tar.gz`, `cfitsio-*.tar.gz`, `psrcat_pkg*.tar.gz`) |
 | `--wheel-dir DIR` | Local Python wheels directory (pip/uv `--no-index --find-links`) |
 | `--python-env MODE` | Python environment for the pinned deps: `venv` (default, creates `$PREFIX/venv`), `system` (use `python3` on PATH), or a path to a python executable / conda env prefix / existing venv prefix |
+| `--no-shell-rc` | Do not add the auto-source hook for `env.sh` / `env.fish` to the shell rc file |
 | `--dry-run` | Print the full plan, zero side effects |
 | `--yes` / `-y` | Skip the apt confirmation (required in non-interactive environments) |
 
 ## Notes
 
+- By default the installer appends an idempotent block to the user's shell rc — `~/.zshrc` (zsh), `~/.bashrc` (bash), or `~/.config/fish/config.fish` (fish, `$XDG_CONFIG_HOME` respected) — chosen from `$SHELL` with a fallback to whichever rc exists. The block sources `$PREFIX/env.sh` (or `env.fish` for fish) on every new shell, so the stack is on `PATH` automatically. Both `env.sh` (POSIX syntax) and `env.fish` (fish syntax) are always generated. Re-running updates the block in place if `--prefix` changed; use `--no-shell-rc` to skip this.
 - System `libfftw3-dev` is double-precision only and `libcfitsio-dev` is non-reentrant, so fftw/cfitsio are built from source into the prefix.
 - dspsr automatically applies API-compat patches for psrchive ≥ 2026-05 (idempotent; skipped when the patterns are gone).
 - CUDA support for dspsr is enabled automatically when `/usr/local/cuda` is present.
