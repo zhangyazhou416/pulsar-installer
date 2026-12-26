@@ -1,0 +1,422 @@
+"""Per-component build recipes — the domain knowledge that must not drift.
+
+Each build_* function takes an Engine (ctx) and raises StageFailure on error.
+The heavy patches (dspsr's psrchive API compat) are kept here, idempotently.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from .run import StageFailure, log_info, log_ok, log_warn
+
+# Install subdirs under PREFIX (--prefix / PGPLOT_DIR / $TEMPO2 targets).
+COMPONENT_SUBDIRS = [
+    "fftw", "cfitsio", "pgplot", "tempo", "tempo2", "psrchive", "dspsr", "psrcat", "presto",
+]
+
+DSPSR_BACKENDS = [
+    "apsr", "asp", "bcpm", "bpsr", "caspsr", "cpsr2", "cpsr", "dummy", "fits", "gmrt",
+    "guppi", "kat", "lbadr64", "lbadr", "lump", "lwa", "mark4", "mark5", "maxim", "mwa",
+    "pdev", "pmdaq", "s2", "sigproc", "spda1k", "spigot", "vdif", "uwb",
+]
+
+# m4 macros dspsr's bootstrap borrows from the psrchive tree's .build-commons/autoconf/.
+PSRCHIVE_M4 = [
+    "ac_pkg_swig.m4", "ac_python_devel.m4", "compiler.m4", "debug.m4", "getopt_long.m4",
+    "cfitsio.m4", "pgplot.m4", "local.m4", "package.m4", "tempo2.m4",
+]
+
+
+def _pref(ctx, subdir: str) -> str:
+    return str(ctx.prefix / subdir)
+
+
+# ---------------------------------------------------------------------------
+# deps: fftw (single precision) + cfitsio (reentrant)
+# ---------------------------------------------------------------------------
+def build_fftw(ctx) -> None:
+    ver = ctx.versions.get("FFTW_VERSION") or "3.2.2"
+    lib = ctx.prefix / "fftw/lib"
+    if (lib / "libfftw3f.so").exists() or (lib / "libfftw3f.a").exists():
+        log_ok("fftw single-precision library already present, skipping")
+        return
+    tgz = ctx.src_dir / f"fftw-{ver}.tar.gz"
+    src = ctx.src_dir / f"fftw-{ver}"
+    ctx.ensure_tarball(ctx.versions["FFTW_URL"], tgz, ctx.versions.get("FFTW_SHA256", ""))
+    shutil.rmtree(src, ignore_errors=True)
+    ctx.archive_install(tgz, src)
+    cfg = ["./configure", "--enable-shared", "--enable-float"]
+    if platform.machine().lower() in ("x86_64", "amd64", "i386", "i686"):
+        cfg.append("--enable-sse")
+    cfg += ["--disable-dependency-tracking", f"--prefix={_pref(ctx, 'fftw')}"]
+    ctx.run(cfg, cwd=src)
+    ctx.run(["make", "clean"], cwd=src)
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+def build_cfitsio(ctx) -> None:
+    ver = ctx.versions.get("CFITSIO_VERSION") or "3.49"
+    lib = ctx.prefix / "cfitsio/lib"
+    if (lib / "libcfitsio.so").exists() or (lib / "libcfitsio.a").exists():
+        log_ok("cfitsio already present, skipping")
+        return
+    tgz = ctx.src_dir / f"cfitsio-{ver}.tar.gz"
+    src = ctx.src_dir / f"cfitsio-{ver}"
+    ctx.ensure_tarball(ctx.versions["CFITSIO_URL"], tgz, ctx.versions.get("CFITSIO_SHA256", ""))
+    shutil.rmtree(src, ignore_errors=True)
+    ctx.archive_install(tgz, src)
+    ctx.run(["./configure", f"--prefix={_pref(ctx, 'cfitsio')}", "--enable-reentrant"], cwd=src)
+    ctx.run(["make", "clean"], cwd=src)
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "shared"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+# ---------------------------------------------------------------------------
+# tempo (classic, optional)
+# ---------------------------------------------------------------------------
+def build_tempo(ctx) -> None:
+    src = ctx.src_dir / "tempo"
+    ref = ctx.pinned_ref("tempo")
+    ctx.ensure_repo(src, ctx.versions["TEMPO_URL"], "", ref, "tempo")
+    resolved = ctx.resolve_repo_ref(src, ref)
+    log_info(f"tempo @ {resolved}")
+    if ctx.is_moving_ref(ref) and not ctx.dry_run:
+        ctx.write_back_ref("TEMPO_REF", resolved)
+    # upstream has no bootstrap; ./prepare is a csh script that just runs autoreconf --install
+    ctx.run(["autoreconf", "--install"], cwd=src)
+    ctx.run(["./configure", f"--prefix={_pref(ctx, 'tempo')}"], cwd=src)
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+# ---------------------------------------------------------------------------
+# tempo2
+# ---------------------------------------------------------------------------
+def build_tempo2(ctx) -> None:
+    src = ctx.src_dir / "tempo2"
+    ref = ctx.pinned_ref("tempo2")
+    ctx.ensure_repo(src, ctx.versions["TEMPO2_URL"],
+                    ctx.versions.get("TEMPO2_MIRROR_URL", ""), ref, "tempo2")
+    resolved = ctx.resolve_repo_ref(src, ref)
+    log_info(f"tempo2 @ {resolved}")
+    if ctx.is_moving_ref(ref) and not ctx.dry_run:
+        ctx.write_back_ref("TEMPO2_REF", resolved)
+
+    # T2runtime (clock/ephemerides) goes in before bootstrap; --enable-shared builds libtempo2.so
+    ctx.install_t2runtime(src)
+    ctx.run_bootstrap(src)
+    ctx.run(["./configure", f"--prefix={_pref(ctx, 'tempo2')}", "--enable-shared"], cwd=src)
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+# ---------------------------------------------------------------------------
+# pgplot — djerius/pgplot-autotool (autotools build, no tarball+patch)
+# ---------------------------------------------------------------------------
+def build_pgplot(ctx) -> None:
+    if (ctx.prefix / "pgplot/grfont.dat").exists():
+        log_ok(f"PGPLOT already present ({ctx.prefix}/pgplot), skipping")
+        return
+    src = ctx.src_dir / "pgplot-autotool"
+    ref = ctx.versions.get("PGPLOT_REF") or "5.2.2-9"
+    url = ctx.versions["PGPLOT_URL"]
+    ctx.ensure_repo(src, url, "", ref, "pgplot (djerius/pgplot-autotool)")
+    resolved = ctx.resolve_repo_ref(src, ref)
+    log_info(f"pgplot @ {resolved}")
+    if ctx.is_moving_ref(ref) and not ctx.dry_run:
+        ctx.write_back_ref("PGPLOT_REF", resolved)
+    # djerius/pgplot-autotool ships a bootstrap (autoreconf -fvi) + standard autotools build
+    ctx.run_bootstrap(src)
+    ctx.run(["./configure", f"--prefix={_pref(ctx, 'pgplot')}"], cwd=src)
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+# ---------------------------------------------------------------------------
+# psrchive
+# ---------------------------------------------------------------------------
+def build_psrchive(ctx) -> None:
+    src = ctx.src_dir / "psrchive"
+    ref = ctx.pinned_ref("psrchive")
+    ctx.ensure_repo(src, ctx.versions["PSRCHIVE_URL"],
+                    ctx.versions.get("PSRCHIVE_MIRROR_URL", ""), ref, "psrchive")
+    resolved = ctx.resolve_repo_ref(src, ref)
+    log_info(f"psrchive @ {resolved}")
+    if ctx.is_moving_ref(ref) and not ctx.dry_run:
+        ctx.write_back_ref("PSRCHIVE_REF", resolved)
+
+    tempo2_bin = ctx.prefix / "tempo2/bin/tempo2"
+    if not tempo2_bin.is_file() and not shutil.which("tempo2"):
+        log_warn(f"psrchive: {tempo2_bin} not found; configure may disable tempo2-dependent features")
+
+    ctx.run_bootstrap(src)
+    ctx.run(["./configure", f"--prefix={_pref(ctx, 'psrchive')}"], cwd=src)
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+# ---------------------------------------------------------------------------
+# dspsr — needs psrchive's autoconf macros + API-compat patches (idempotent)
+# ---------------------------------------------------------------------------
+def _git_grep_files(src: Path, pattern: str, *globs: str, regex: bool = False) -> list[Path]:
+    cmd = ["git", "-C", str(src), "grep", "-l"]
+    if regex:
+        cmd += ["-E"]
+    cmd += ["-e", pattern, "--", *globs]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    return [src / p for p in r.stdout.splitlines() if p.strip()]
+
+
+def _sub_files(files: list[Path], old: str, new: str) -> None:
+    for f in files:
+        data = f.read_text(encoding="utf-8")
+        if old in data:
+            f.write_text(data.replace(old, new), encoding="utf-8")
+
+
+def patch_dspsr_for_psrchive(ctx, src: Path) -> None:
+    # a) Signal::Basis / enum values / Conventional → Convention::*
+    for old, new in [
+        ("Signal::Basis", "Convention::Basis"),
+        ("Signal::Conventional", "Convention::Conventional"),
+    ]:
+        files = _git_grep_files(src, old, "*.h", "*.C")
+        if files:
+            log_info(f"dspsr patch: {old} → {new}")
+            _sub_files(files, old, new)
+    for rx_old, rx_new in [(r"Signal::(Circular|Linear|Elliptical)", r"Convention::\1")]:
+        files = _git_grep_files(src, rx_old, "*.h", "*.C", regex=True)
+        if files:
+            log_info("dspsr patch: Signal::{Circular,Linear,Elliptical} → Convention::*")
+            for f in files:
+                data = f.read_text(encoding="utf-8")
+                new_data = re.sub(rx_old, rx_new, data)
+                if new_data != data:
+                    f.write_text(new_data, encoding="utf-8")
+
+    # b) Calibration::Faraday was removed; equivalent is MEAL::Faraday
+    if _git_grep_files(src, "Pulsar/Faraday.h", "*.h"):
+        log_info("dspsr patch: Calibration::Faraday → MEAL::Faraday")
+        derot_h = src / "Signal/General/dsp/Derotation.h"
+        if derot_h.exists():
+            data = derot_h.read_text(encoding="utf-8")
+            data = data.replace('#include "Pulsar/Faraday.h"', '#include "MEAL/Faraday.h"')
+            data = data.replace("Calibration::Faraday birefringence;", "MEAL::Faraday birefringence;")
+            derot_h.write_text(data, encoding="utf-8")
+        derot_c = src / "Signal/General/Derotation.C"
+        if derot_c.exists():
+            data = derot_c.read_text(encoding="utf-8")
+            data = data.replace("Calibration::Faraday temp;", "MEAL::Faraday temp;")
+            derot_c.write_text(data, encoding="utf-8")
+
+    # c) Signal::string2Basis removed → stream via Convention::Basis
+    ascii_obs = src / "Kernel/Classes/ASCIIObservation.C"
+    if ascii_obs.exists():
+        data = ascii_obs.read_text(encoding="utf-8")
+        old = "    set_basis( Signal::string2Basis(buffer) );"
+        if old in data:
+            log_info("dspsr patch: string2Basis → istringstream")
+            new = (
+                "    // psrchive >= 2026-05-01 removed Signal::string2Basis; stream via Convention::Basis\n"
+                "    std::istringstream basis_input (buffer);\n"
+                "    Convention::Basis basis;\n"
+                "    basis_input >> basis;\n"
+                "    set_basis( basis );"
+            )
+            data = data.replace(old, new)
+            if "#include <sstream>" not in data:
+                if "#include <algorithm>" in data:
+                    data = data.replace("#include <algorithm>",
+                                        "#include <algorithm>\n#include <sstream>", 1)
+                else:
+                    lines = data.splitlines(keepends=True)
+                    idx = next((i for i, ln in enumerate(lines) if ln.startswith("#include")), 0)
+                    lines.insert(idx, "#include <sstream>\n")
+                    data = "".join(lines)
+            ascii_obs.write_text(data, encoding="utf-8")
+
+    # d) sigproc backend: MEAL namespace + new Mount/Directional API
+    sig = src / "Kernel/Formats/sigproc/SigProcObservation.C"
+    if sig.exists():
+        data = sig.read_text(encoding="utf-8")
+        if "\n  Horizon horizon;" in data:
+            log_info("dspsr patch: sigproc MEAL namespaces + new Mount API")
+            data = data.replace("\n  Horizon horizon;", "\n  MEAL::Horizon horizon;")
+            data = data.replace("\n  Directional* directional = &horizon;",
+                                "\n  MEAL::Directional* directional = &horizon;")
+            old = (
+                "    // configure the source coordinates\n"
+                "    directional->set_source_coordinates( coordinates );\n"
+                "\n"
+                "    MJD mjd(tstart);\n"
+                "    directional->set_epoch( mjd );"
+            )
+            new = (
+                "    // configure the source coordinates\n"
+                "    // psrchive >= 2026-05: Mount::set_source_coordinates takes two radians args\n"
+                "    directional->set_source_coordinates( coordinates.ra().getRadians(),\n"
+                "                                         coordinates.dec().getRadians() );\n"
+                "\n"
+                "    // psrchive >= 2026-05: Directional::set_epoch removed; set local sidereal time\n"
+                "    MJD mjd(tstart);\n"
+                "    directional->set_local_sidereal_time( mjd.LST( longitude.getDegrees() ) * M_PI / 12.0 );"
+            )
+            if old in data:
+                data = data.replace(old, new)
+            sig.write_text(data, encoding="utf-8")
+
+
+def copy_psrchive_m4(ctx, src: Path) -> None:
+    pb_m4 = ctx.src_dir / "psrchive/.build-commons/autoconf"
+    if not pb_m4.is_dir():
+        log_warn(f"{pb_m4} not found; if configure reports missing macros, check the psrchive tree")
+        return
+    cfg = src / "config"
+    for m in PSRCHIVE_M4:
+        if not (cfg / m).exists() and (pb_m4 / m).exists():
+            log_info(f"adding missing macro: {m}")
+            if not ctx.dry_run:
+                cfg.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pb_m4 / m, cfg / m)
+
+
+def build_dspsr(ctx) -> None:
+    src = ctx.src_dir / "dspsr"
+    ref = ctx.pinned_ref("dspsr")
+    ctx.ensure_repo(src, ctx.versions["DSPSR_URL"],
+                    ctx.versions.get("DSPSR_MIRROR_URL", ""), ref, "dspsr")
+    resolved = ctx.resolve_repo_ref(src, ref)
+    log_info(f"dspsr @ {resolved}")
+    if ctx.is_moving_ref(ref) and not ctx.dry_run:
+        ctx.write_back_ref("DSPSR_REF", resolved)
+
+    psrcfg = ctx.prefix / "psrchive/bin/psrchive-config"
+    if not psrcfg.is_file() and not shutil.which("psrchive-config"):
+        log_warn(f"dspsr: {psrcfg} not found; bootstrap/configure will most likely fail (install psrchive first)")
+
+    ctx.select_dspsr_backends(src)
+    patch_dspsr_for_psrchive(ctx, src)
+    copy_psrchive_m4(ctx, src)
+
+    ctx.run_bootstrap(src)
+    # sigproc backend includes MEAL headers by flat name → add -I.../psrchive/include/MEAL
+    meal_inc = f"-I{_pref(ctx, 'psrchive')}/include/MEAL"
+    cppflags = ctx.build_env()["CPPFLAGS"] + " " + meal_inc
+    cfg = ["./configure", f"--prefix={_pref(ctx, 'dspsr')}",
+           "F77=gfortran", "CFLAGS=-fPIC", "FFLAGS=-fPIC"]
+    if Path("/usr/local/cuda").is_dir():
+        log_info("found /usr/local/cuda; enabling CUDA support (dspsr -cuda 0 ...)")
+        cfg += ["--with-cuda-dir=/usr/local/cuda",
+                "--with-cuda-include-dir=/usr/local/cuda/include",
+                "--with-cuda-lib-dir=/usr/local/cuda/lib64"]
+    ctx.run(cfg, cwd=src, env={"CPPFLAGS": cppflags})
+    ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
+    ctx.run(["make", "install"], cwd=src)
+
+
+# ---------------------------------------------------------------------------
+# psrcat — ATNF download URL is dead, tarball fetched manually
+# ---------------------------------------------------------------------------
+def build_psrcat(ctx) -> None:
+    bin_ = ctx.prefix / "psrcat/bin/psrcat"
+    db = ctx.prefix / "psrcat/psrcat.db"
+    if bin_.is_file() and db.is_file():
+        log_ok("psrcat already installed, skipping")
+        return
+    root = ctx.src_dir / "psrcat_tar"
+
+    pkg = None
+    if ctx.psrcat_tarball:
+        tb = Path(os.path.expanduser(ctx.psrcat_tarball))
+        if tb.is_file():
+            pkg = tb
+        elif not ctx.dry_run:
+            raise SystemExit(f"psrcat: --psrcat-tarball file does not exist: {ctx.psrcat_tarball}")
+        else:
+            ctx.plan(f"psrcat: --psrcat-tarball not found: {ctx.psrcat_tarball}")
+    else:
+        search_dirs = ([ctx.tarball_dir] if getattr(ctx, "tarball_dir", None) else []) + [
+            ctx.src_dir, Path.home() / "Downloads", Path.cwd(),
+        ]
+        for d in search_dirs:
+            for cand in sorted(d.glob("psrcat_pkg*.tar.gz")):
+                if cand.is_file():
+                    pkg = cand
+                    break
+            if pkg is not None:
+                break
+    if pkg is None:
+        msg = (
+            "psrcat: no psrcat_pkg*.tar.gz found. ATNF's download URL is dead; download the "
+            "source package manually from https://www.atnf.csiro.au/research/pulsar/psrcat/, "
+            "pass it via --psrcat-tarball PATH, or drop it under ~/Downloads / --src-dir and re-run")
+        if ctx.dry_run:
+            # dry-run must still print the full plan: warn instead of aborting
+            log_warn(msg)
+            ctx.plan(f"psrcat: extract psrcat_pkg*.tar.gz → {root}; compile with gcc -fcommon; "
+                     "install bin/psrcat + psrcat.db")
+            return
+        raise SystemExit(msg)
+    log_info(f"psrcat source package: {pkg}")
+
+    if ctx.dry_run:
+        ctx.plan(f"extract {pkg} → {root}; compile with gcc -fcommon; install bin/psrcat + psrcat.db")
+        return
+
+    shutil.rmtree(root, ignore_errors=True)
+    ctx.archive_install(pkg, root)
+    ctx.run(["gcc", "-fcommon", "-O2", "-o", "psrcat", *[str(p) for p in sorted(root.glob("*.c"))], "-lm"],
+            cwd=root)
+    bin_.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / "psrcat", bin_)
+    os.chmod(bin_, 0o755)
+    db_src = next((p for p in sorted(root.rglob("psrcat.db"))), None)
+    if db_src is None:
+        raise SystemExit(f"psrcat: no psrcat.db in the source package (check {root})")
+    db.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(db_src, db)
+    os.chmod(db, 0o644)
+
+
+# ---------------------------------------------------------------------------
+# presto (optional, --with-presto)
+# ---------------------------------------------------------------------------
+def build_presto(ctx) -> None:
+    src = ctx.src_dir / "presto"
+    tag = ctx.pinned_ref("presto")
+    ctx.ensure_repo(src, ctx.versions["PRESTO_URL"], "", tag, "presto")
+
+    # meson is installed into the selected Python environment (keeps the system clean)
+    ctx.venv_pip(["meson"])
+    meson_bin = str(ctx.python_exe().parent / "meson")
+    if not Path(meson_bin).exists():
+        meson_bin = str(ctx.prefix / "venv/bin/meson")
+    if not Path(meson_bin).exists():
+        meson_bin = shutil.which("meson") or "meson"
+
+    # `--wipe` lets a retry after a failed compile/install reuse the build dir
+    setup_cmd = [meson_bin, "setup"]
+    if (src / "build/meson-private").is_dir():
+        setup_cmd.append("--wipe")
+    setup_cmd += ["build", f"--prefix={_pref(ctx, 'presto')}"]
+    if not ctx.run(setup_cmd, cwd=src, ok=False):
+        log_warn("presto: meson setup failed (the most common cause is an upstream build that hard-requires PGPLOT)")
+        log_warn("        skipping PRESTO; tempo2/psrchive/dspsr/psrcat are unaffected.")
+        raise StageFailure("presto meson setup failed")
+    ctx.run([meson_bin, "compile", "-C", "build"], cwd=src)
+    ctx.run([meson_bin, "install", "-C", "build"], cwd=src)
+    # Python bindings (non-fatal)
+    try:
+        ctx.venv_pip([str(src / "python")])
+    except StageFailure:
+        log_warn(f"presto: Python bindings install failed (non-fatal); the C tools are in {ctx.prefix}/presto/bin")
