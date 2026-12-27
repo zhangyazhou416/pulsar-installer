@@ -228,11 +228,19 @@ class Engine:
         flags.append(f"-I{self.prefix}/pgplot/include/pgplot")
         return " ".join(flags)
 
+    def _lib_dirs(self) -> list[str]:
+        """All library dirs holding stack libs, including multiarch subdirs."""
+        dirs = [f"{self.prefix}/{s}/lib" for s in recipes.COMPONENT_SUBDIRS]
+        for d in self._extra_lib_dirs():
+            if d not in dirs:
+                dirs.append(d)
+        return dirs
+
     def _comp_lib_flags(self) -> str:
         parts = []
-        for s in recipes.COMPONENT_SUBDIRS:
-            parts.append(f"-L{self.prefix}/{s}/lib")
-            parts.append(f"-Wl,-rpath,{self.prefix}/{s}/lib")
+        for d in self._lib_dirs():
+            parts.append(f"-L{d}")
+            parts.append(f"-Wl,-rpath,{d}")
         return " ".join(parts)
 
     def _clean_path(self) -> str:
@@ -253,9 +261,12 @@ class Engine:
         py_bin = str(self.python_exe().parent)
         bins = [f"{self.prefix}/{s}/bin" for s in recipes.COMPONENT_SUBDIRS] + [py_bin]
         env["PATH"] = ":".join(bins) + ":" + self._clean_path()
-        libs = ":".join(f"{self.prefix}/{s}/lib" for s in recipes.COMPONENT_SUBDIRS)
+        lib_dirs = self._lib_dirs()
+        libs = ":".join(lib_dirs)
         env["LD_LIBRARY_PATH"] = self._append_env("LD_LIBRARY_PATH", libs)
-        pkg = ":".join(f"{self.prefix}/{s}/lib/pkgconfig" for s in recipes.COMPONENT_SUBDIRS)
+        pkg_dirs = [f"{self.prefix}/{s}/lib/pkgconfig" for s in recipes.COMPONENT_SUBDIRS]
+        pkg_dirs += [f"{d}/pkgconfig" for d in self._extra_lib_dirs() if f"{d}/pkgconfig" not in pkg_dirs]
+        pkg = ":".join(pkg_dirs)
         env["PKG_CONFIG_PATH"] = self._append_env("PKG_CONFIG_PATH", pkg)
         env["CPPFLAGS"] = self._comp_include_flags() + self._existing_flag("CPPFLAGS")
         env["LDFLAGS"] = self._comp_lib_flags() + self._existing_flag("LDFLAGS")
