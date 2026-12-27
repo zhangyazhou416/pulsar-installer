@@ -60,7 +60,7 @@ When it finishes, the installer has already appended an auto-source hook to your
     # or open a new terminal; or directly: source /home/you/Pulsar/env.sh
 ```
 
-Run that `source` command (or open a new terminal) and you are ready to use `tempo2`, `psrchive-config`, `dspsr`, `psrcat`, ...
+Run that `source` command (or open a new terminal) and you are ready to use `tempo2`, `psrchive`, `dspsr`, `psrcat`, ...
 
 ## Offline install
 
@@ -188,7 +188,7 @@ Switching `--python-env` changes the stage spec, so `python-venv` re-runs automa
 - **Markers**: `$PREFIX/.stack/<stage>.done` stores `spec=<sha256 of stage inputs>`, `ref=<resolved git SHA>` and a timestamp. A stage is skipped only when both match. Re-run the same command to resume after a failure.
 - **Freshness**: before the marker check the installer fetches existing git checkouts and updates moving refs, so `HEAD`/`main`/`master` pins pick up new upstream commits; a changed pin in `versions.env` also invalidates the marker.
 - **Lockfile**: `$PREFIX/share/pulsar-stack/stack.lock` records generator, prefix, `offline` flag, per-component URL/pin/resolved SHA (or version) and self-check status.
-- **Self-check** re-runs whenever any upstream stage marker changed, and probes `tempo2`, `psrchive-config`, `dspsr`, `psrcat`, `astropy/pint` in the chosen Python and optional `presto`.
+- **Self-check** re-runs whenever any upstream stage marker changed, and probes `tempo2`, `psrchive`, `dspsr`, `psrcat`, `astropy/pint` in the chosen Python and optional `presto`.
 
 ## Notes and troubleshooting
 

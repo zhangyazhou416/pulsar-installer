@@ -222,7 +222,11 @@ class Engine:
 
 
     def _comp_include_flags(self) -> str:
-        return " ".join(f"-I{self.prefix}/{s}/include" for s in recipes.COMPONENT_SUBDIRS)
+        flags = [f"-I{self.prefix}/{s}/include" for s in recipes.COMPONENT_SUBDIRS]
+        # pgplot-autotool installs its headers under include/pgplot/ (cpgplot.h, pgplot.h);
+        # Meson-based builds (presto) only use find_library(), not pgplot.pc, so add it here.
+        flags.append(f"-I{self.prefix}/pgplot/include/pgplot")
+        return " ".join(flags)
 
     def _comp_lib_flags(self) -> str:
         parts = []
@@ -1060,17 +1064,23 @@ class Engine:
     def probe(self, exe: Path, arg_specs: list[str]) -> str | None:
         if not exe.is_file() or not os.access(exe, os.X_OK):
             return None
+        bad_prefixes = ("error", "usage", "unrecognized", "invalid option", "unknown", "not found")
+        fallback: str | None = None
         for spec in arg_specs:
             args = shlex.split(spec)
             r = subprocess.run([str(exe), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-            if r.returncode != 0:
-                continue
             out = (r.stdout or "").strip() or (r.stderr or "").strip()
-            for line in out.splitlines():
-                line = line.strip()
-                if line:
-                    return line[:60]
-        return None
+            first = next((ln.strip() for ln in out.splitlines() if ln.strip()), None)
+            if not first:
+                continue
+            if r.returncode == 0:
+                return first[:60]
+            # Some tools (tempo2 -v, psrcat -v) print the version but exit non-zero
+            if first.lower().startswith(bad_prefixes):
+                continue
+            if fallback is None:
+                fallback = first[:60]
+        return fallback
 
     def _record_sc(self, name: str, ok: bool, version: str, path: str) -> None:
         self._selfcheck.append({"component": name, "available": ok, "version": version or None, "path": path or None})
@@ -1078,7 +1088,7 @@ class Engine:
     def stage_self_check(self) -> None:
         log_info("probing versions component by component, then writing selfcheck.json and env.sh")
         if self.dry_run:
-            self.plan("probe tempo2/psrchive-config/dspsr/psrcat/venv python; write selfcheck.json + env.sh")
+            self.plan("probe tempo2/psrchive/dspsr/psrcat/python env; write selfcheck.json + env.sh")
             return
 
         # tempo2
@@ -1090,7 +1100,7 @@ class Engine:
 
         # psrchive / dspsr / psrcat
         for name, exe, specs in [
-            ("psrchive", self.prefix / "psrchive/bin/psrchive-config", ["--version", "-V"]),
+            ("psrchive", self.prefix / "psrchive/bin/psrchive", ["--version", "-V"]),
             ("dspsr", self.prefix / "dspsr/bin/dspsr", ["--version", "-V"]),
             ("psrcat", self.prefix / "psrcat/bin/psrcat", ["-v", "-V", "--version"]),
         ]:
@@ -1162,6 +1172,18 @@ class Engine:
         log_ok(f"stack lockfile: {out}")
 
     # ------------------------------------------------------------------ env.sh
+    def _extra_lib_dirs(self) -> list[str]:
+        """Existing multiarch lib subdirs (e.g. meson's presto/lib/x86_64-linux-gnu)."""
+        out: list[str] = []
+        for s in recipes.COMPONENT_SUBDIRS:
+            base = self.prefix / s / "lib"
+            if not base.is_dir():
+                continue
+            for sub in sorted(base.iterdir()):
+                if sub.is_dir() and sub.name != "pkgconfig":
+                    out.append(str(sub))
+        return out
+
     def env_fish_body(self) -> str:
         """Fish-syntax equivalent of env.sh (fish cannot source POSIX sh)."""
         L: list[str] = []
@@ -1175,6 +1197,13 @@ class Engine:
         L.append('    if test -d "$PULSAR_PREFIX/$p/lib"; set -gx LD_LIBRARY_PATH "$PULSAR_PREFIX/$p/lib" $LD_LIBRARY_PATH; end')
         L.append('    if test -d "$PULSAR_PREFIX/$p/lib/pkgconfig"; set -gx PKG_CONFIG_PATH "$PULSAR_PREFIX/$p/lib/pkgconfig" $PKG_CONFIG_PATH; end')
         L.append("end")
+        extra = self._extra_lib_dirs()
+        if extra:
+            L.append("# extra lib dirs (multiarch, e.g. meson installs like presto's lib/x86_64-linux-gnu)")
+            L.append("for libdir in " + " ".join(shlex.quote(d) for d in extra))
+            L.append('    if test -d "$libdir"; set -gx LD_LIBRARY_PATH "$libdir" $LD_LIBRARY_PATH; end')
+            L.append('    if test -d "$libdir/pkgconfig"; set -gx PKG_CONFIG_PATH "$libdir/pkgconfig" $PKG_CONFIG_PATH; end')
+            L.append("end")
         if self.python_env_mode == "venv":
             L.append('if test -d "$PULSAR_PREFIX/venv/bin"; set -gx PATH "$PULSAR_PREFIX/venv/bin" $PATH; end')
             L.append('set -gx PULSAR_PYTHON "$PULSAR_PREFIX/venv/bin/python"')
@@ -1210,6 +1239,13 @@ class Engine:
         L.append('  [ -d "$PULSAR_PREFIX/$p/lib" ] && LD_LIBRARY_PATH="$PULSAR_PREFIX/$p/lib:${LD_LIBRARY_PATH:-}"')
         L.append('  [ -d "$PULSAR_PREFIX/$p/lib/pkgconfig" ] && PKG_CONFIG_PATH="$PULSAR_PREFIX/$p/lib/pkgconfig:${PKG_CONFIG_PATH:-}"')
         L.append("done")
+        extra = self._extra_lib_dirs()
+        if extra:
+            L.append("# extra lib dirs (multiarch, e.g. meson installs like presto's lib/x86_64-linux-gnu)")
+            L.append("for libdir in " + " ".join(shlex.quote(d) for d in extra) + "; do")
+            L.append('  [ -d "$libdir" ] && LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}"')
+            L.append('  [ -d "$libdir/pkgconfig" ] && PKG_CONFIG_PATH="$libdir/pkgconfig:${PKG_CONFIG_PATH:-}"')
+            L.append("done")
         if self.python_env_mode == "venv":
             L.append('[ -d "$PULSAR_PREFIX/venv/bin" ] && PATH="$PULSAR_PREFIX/venv/bin:$PATH"')
             L.append('export PULSAR_PYTHON="$PULSAR_PREFIX/venv/bin/python"')

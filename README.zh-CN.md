@@ -60,7 +60,7 @@ python3 install_pulsar_stack.py --yes --prefix /opt/pulsar   # 自定义安装�
     # or open a new terminal; or directly: source /home/you/Pulsar/env.sh
 ```
 
-在当前终端执行这条 `source` 命令（或新开一个终端）后，即可直接使用 `tempo2`、`psrchive-config`、`dspsr`、`psrcat` 等命令。
+在当前终端执行这条 `source` 命令（或新开一个终端）后，即可直接使用 `tempo2`、`psrchive`、`dspsr`、`psrcat` 等命令。
 
 ## 离线安装
 
@@ -188,7 +188,7 @@ if [ -f "$HOME/Pulsar/env.sh" ]; then source "$HOME/Pulsar/env.sh"; fi
 - **Marker**：`$PREFIX/.stack/<stage>.done` 记录 `spec=<stage 输入 sha256>`、`ref=<解析后的 git SHA>` 和时间戳；两者都匹配才跳过。失败后重跑同一条命令即可继续。
 - **新鲜度**：marker 检查前会先 fetch 现有 git 仓库并更新 moving ref，因此 `HEAD`/`main`/`master` 能感知上游新提交；`versions.env` 中 pin 变化同样会使 marker 失效。
 - **Lockfile**：`$PREFIX/share/pulsar-stack/stack.lock` 记录生成器、prefix、`offline` 标志、各组件 URL/pin/resolved SHA（或版本号）以及 self-check 状态。
-- **Self-check** 会在任一上游 stage marker 变化时重跑，探测 `tempo2`、`psrchive-config`、`dspsr`、`psrcat`、所选 Python 中的 `astropy`/`pint`，以及可选的 `presto`。
+- **Self-check** 会在任一上游 stage marker 变化时重跑，探测 `tempo2`、`psrchive`、`dspsr`、`psrcat`、所选 Python 中的 `astropy`/`pint`，以及可选的 `presto`。
 
 ## 备注与排错
 

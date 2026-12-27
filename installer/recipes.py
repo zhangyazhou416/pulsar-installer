@@ -301,9 +301,12 @@ def build_dspsr(ctx) -> None:
     if ctx.is_moving_ref(ref) and not ctx.dry_run:
         ctx.write_back_ref("DSPSR_REF", resolved)
 
-    psrcfg = ctx.prefix / "psrchive/bin/psrchive-config"
-    if not psrcfg.is_file() and not shutil.which("psrchive-config"):
-        log_warn(f"dspsr: {psrcfg} not found; bootstrap/configure will most likely fail (install psrchive first)")
+    psr_tools = [ctx.prefix / "psrchive/bin/psrchive-config",
+                 ctx.prefix / "psrchive/bin/psrchive_config",
+                 ctx.prefix / "psrchive/bin/psrchive"]
+    if not any(p.is_file() for p in psr_tools) and not shutil.which("psrchive-config") and not shutil.which("psrchive_config"):
+        log_warn(f"dspsr: no psrchive tools found under {ctx.prefix}/psrchive/bin; "
+                 "bootstrap/configure will most likely fail (install psrchive first)")
 
     ctx.select_dspsr_backends(src)
     patch_dspsr_for_psrchive(ctx, src)
