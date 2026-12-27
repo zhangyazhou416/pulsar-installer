@@ -22,8 +22,8 @@ English | [简体中文](README.zh-CN.md)
 | tempo | `tempo` | git | ✓ (failure only warns) |
 | tempo2 | `tempo2` | git `ipta/tempo2` (commit pinned) | |
 | pgplot | `pgplot` | git `djerius/pgplot-autotool` (tag pinned) | ✓ (failure only warns) |
-| psrchive | `psrchive` | git `gitlab.com/pulsar-astronomy/psrchive` (commit pinned) | |
-| dspsr | `dspsr` | git `gitlab.com/pulsar-astronomy/dspsr` (commit pinned) | |
+| psrchive | `psrchive` | git `gitlab.com/pulsar-astronomy/psrchive` (commit pinned; PGPLOT graphics when pgplot is installed) | |
+| dspsr | `dspsr` | git `gitlab.com/pulsar-astronomy/dspsr` (commit pinned; PGPLOT tools/plotting when pgplot is installed) | |
 | psrcat | `psrcat` | ATNF tarball (`PSRCAT_URL`, v2.6.1) | |
 | presto | `presto` | git `scottransom/presto` (tag pinned) | ✓ (`--with-presto`) |
 
@@ -110,7 +110,7 @@ $PREFIX/                          # default ~/Pulsar (--prefix DIR)
 ## Pipeline (stage order)
 
 ```text
-preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → tempo2 → [pgplot]
+preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → [pgplot] → tempo2
          → psrchive → dspsr → psrcat → [presto] → self-check
 ```
 
@@ -121,10 +121,10 @@ preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → te
 | `python-venv` | set up the Python environment (`venv`/`system`/path) and install pinned `PY_*` packages |
 | `deps` | build fftw (float) and cfitsio (reentrant) from source |
 | `tempo` | optional classic tempo |
-| `tempo2` | T2runtime (clocks/ephemerides) + tempo2 with `--enable-shared` |
-| `pgplot` | optional PGPLOT (djerius/pgplot-autotool) |
-| `psrchive` | psrchive (submodules initialized automatically online) |
-| `dspsr` | backends selection, psrchive ≥ 2026-05 API-compat patches (idempotent), optional CUDA |
+| `tempo2` | T2runtime (clocks/ephemerides) + tempo2 with `--enable-shared`; builds/installs the PGPLOT plugins (plk, plotMany, grTemplate, ...) when PGPLOT is detected |
+| `pgplot` | optional PGPLOT (djerius/pgplot-autotool); must run before tempo2/psrchive/dspsr so their configure detects it |
+| `psrchive` | psrchive (submodules initialized automatically online); builds psrplot/pav/... when PGPLOT is detected |
+| `dspsr` | backends selection, psrchive ≥ 2026-05 API-compat patches (idempotent), optional CUDA; builds searchplot/plotting when PGPLOT is detected |
 | `psrcat` | compile 12 C sources in parallel with `gcc -fcommon`, install `psrcat` + `psrcat.db` |
 | `presto` | optional PRESTO via meson (`--with-presto`) |
 | `self-check` | version probes, write `selfcheck.json`, `stack.lock`, `env.sh`/`env.fish` and shell hook |
@@ -188,7 +188,7 @@ Switching `--python-env` changes the stage spec, so `python-venv` re-runs automa
 - **Markers**: `$PREFIX/.stack/<stage>.done` stores `spec=<sha256 of stage inputs>`, `ref=<resolved git SHA>` and a timestamp. A stage is skipped only when both match. Re-run the same command to resume after a failure.
 - **Freshness**: before the marker check the installer fetches existing git checkouts and updates moving refs, so `HEAD`/`main`/`master` pins pick up new upstream commits; a changed pin in `versions.env` also invalidates the marker.
 - **Lockfile**: `$PREFIX/share/pulsar-stack/stack.lock` records generator, prefix, `offline` flag, per-component URL/pin/resolved SHA (or version) and self-check status.
-- **Self-check** re-runs whenever any upstream stage marker changed, and probes `tempo2`, `psrchive`, `dspsr`, `psrcat`, `astropy/pint` in the chosen Python and optional `presto`.
+- **Self-check** re-runs whenever any upstream stage marker changed, and probes `tempo2`, `psrchive`, `dspsr`, `psrcat`, `pgplot` (library + `grfont.dat`) and its tool probes (`psrchive/bin/psrplot`, `dspsr/bin/searchplot`, tempo2 `plotMany_*.t2`), `astropy/pint` in the chosen Python and optional `presto`.
 
 ## Notes and troubleshooting
 
@@ -197,7 +197,8 @@ Switching `--python-env` changes the stage spec, so `python-venv` re-runs automa
 - **psrcat**: downloaded automatically from `PSRCAT_URL` to `$PREFIX/src/psrcat_pkg.tar.gz`; offline mode needs a local package via `--psrcat-tarball` or `--tarball-dir`.
 - **uv / ensurepip**: on Debian/Deepin `python3 -m venv` requires the matching `python3.X-venv` package; installing `uv` avoids this (it creates venvs itself). The installer prints a clear hint when `ensurepip` is missing.
 - **Why source-build fftw/cfitsio**: the distro `libfftw3-dev` setup here lacks the single-precision/reentrant dev support needed by psrchive/dspsr, so both are built into the prefix.
-- **dspsr specifics**: writes `backends.list` (28 backends), copies missing autoconf macros from psrchive's `.build-commons/autoconf`, applies idempotent API-compat patches for psrchive ≥ 2026-05, and enables CUDA automatically when `/usr/local/cuda` exists.
+- **dspsr specifics**: writes `backends.list` (28 backends), copies missing autoconf macros from psrchive's `.build-commons/autoconf` (including `x11.m4`, which `pgplot.m4` requires), applies idempotent API-compat patches for psrchive ≥ 2026-05, and enables CUDA automatically when `/usr/local/cuda` exists.
+- **PGPLOT detection**: tempo2/psrchive/dspsr use the `SWIN_LIB_PGPLOT` macro, which probes `-I$PGPLOT_DIR` / `-L$PGPLOT_DIR`, while `djerius/pgplot-autotool` installs headers as `$PREFIX/pgplot/include/pgplot/cpgplot.h` and libs in `$PREFIX/pgplot/lib`. The installer therefore passes `-I$PREFIX/pgplot/include/pgplot` in `CPPFLAGS` and `-L$PREFIX/pgplot/lib` in `LDFLAGS`; if PGPLOT is present but configure still fails to detect it, the tempo2/psrchive/dspsr stage aborts instead of silently building without graphics. The stage marker includes `pgplot=0/1`, so re-running after a later pgplot install automatically reconfigures those three components.
 - **conda pollution**: conda directories are stripped from `PATH` for build subprocesses so `configure` does not pick them up (the log notes what was stripped).
 - **Git progress**: `git clone`/`git fetch` output streams live; progress updates render in place on a TTY and line-by-line when redirected/logged.
 - **Logs**: each stage writes `$PREFIX/logs/<timestamp>_<stage>.log`; failures print the log path.

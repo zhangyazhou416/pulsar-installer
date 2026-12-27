@@ -28,14 +28,49 @@ DSPSR_BACKENDS = [
 ]
 
 # m4 macros dspsr's bootstrap borrows from the psrchive tree's .build-commons/autoconf/.
+# x11.m4 is required by pgplot.m4 (SWIN_LIB_PGPLOT AC_REQUIREs SWIN_LIB_X11).
 PSRCHIVE_M4 = [
     "ac_pkg_swig.m4", "ac_python_devel.m4", "compiler.m4", "debug.m4", "getopt_long.m4",
-    "cfitsio.m4", "pgplot.m4", "local.m4", "package.m4", "tempo2.m4",
+    "cfitsio.m4", "pgplot.m4", "x11.m4", "local.m4", "package.m4", "tempo2.m4",
 ]
 
 
 def _pref(ctx, subdir: str) -> str:
     return str(ctx.prefix / subdir)
+
+
+def _pgplot_installed(ctx) -> bool:
+    lib = ctx.prefix / "pgplot/lib"
+    return any((lib / n).exists() for n in ("libcpgplot.so", "libcpgplot.a"))
+
+
+def _check_pgplot_detected(ctx, src: Path, component: str) -> None:
+    """Verify configure enabled PGPLOT when pgplot is installed in the prefix.
+
+    psrchive/tempo2/dspsr use SWIN_LIB_PGPLOT, which probes -I$PGPLOT_DIR and
+    -L$PGPLOT_DIR.  pgplot-autotool installs into include/pgplot/ and lib/, so
+    detection relies on CPPFLAGS/LDFLAGS from Engine.build_env().  Without them
+    configure silently disables PGPLOT and skips/omits pgplot-only tools
+    (psrchive psrplot/pav, dspsr searchplot, tempo2 plot plugins).
+    """
+    if ctx.dry_run:
+        return
+    hdr = src / "config.h"
+    if not hdr.is_file():
+        log_warn(f"{component}: no config.h at {hdr}; cannot verify PGPLOT detection")
+        return
+    text = hdr.read_text(encoding="utf-8", errors="replace")
+    detected = re.search(r"^\s*#\s*define\s+HAVE_PGPLOT\b", text, re.M) is not None
+    if detected:
+        log_ok(f"{component}: PGPLOT detected ({ctx.prefix}/pgplot)")
+    elif _pgplot_installed(ctx):
+        raise StageFailure(
+            f"{component}: PGPLOT is installed at {ctx.prefix}/pgplot but configure did not "
+            "detect it (PGPLOT graphics tools would be silently disabled). Check that CPPFLAGS "
+            f"contains -I{ctx.prefix}/pgplot/include/pgplot and LDFLAGS contains "
+            f"-L{ctx.prefix}/pgplot/lib.")
+    else:
+        log_warn(f"{component}: PGPLOT not installed; building without PGPLOT graphics support")
 
 
 # ---------------------------------------------------------------------------
@@ -115,8 +150,16 @@ def build_tempo2(ctx) -> None:
     ctx.install_t2runtime(src)
     ctx.run_bootstrap(src)
     ctx.run(["./configure", f"--prefix={_pref(ctx, 'tempo2')}", "--enable-shared"], cwd=src)
+    _check_pgplot_detected(ctx, src, "tempo2")
     ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
     ctx.run(["make", "install"], cwd=src)
+    # tempo2 plotting plugins (plk, plotMany, grTemplate, ...) are compiled only
+    # when configure detected PGPLOT.  Best-effort: a plugin failure does not
+    # invalidate the installed core tempo2.
+    if ctx.run(["make", "plugins"], cwd=src, ok=False):
+        ctx.run(["make", "plugins-install"], cwd=src, ok=False)
+    else:
+        log_warn("tempo2: plugin build failed (non-fatal); core tempo2 is installed")
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +203,7 @@ def build_psrchive(ctx) -> None:
 
     ctx.run_bootstrap(src)
     ctx.run(["./configure", f"--prefix={_pref(ctx, 'psrchive')}"], cwd=src)
+    _check_pgplot_detected(ctx, src, "psrchive")
     ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
     ctx.run(["make", "install"], cwd=src)
 
@@ -324,6 +368,7 @@ def build_dspsr(ctx) -> None:
                 "--with-cuda-include-dir=/usr/local/cuda/include",
                 "--with-cuda-lib-dir=/usr/local/cuda/lib64"]
     ctx.run(cfg, cwd=src, env={"CPPFLAGS": cppflags})
+    _check_pgplot_detected(ctx, src, "dspsr")
     ctx.run(["make", f"-j{ctx.jobs}"], cwd=src)
     ctx.run(["make", "install"], cwd=src)
 

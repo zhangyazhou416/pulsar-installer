@@ -27,8 +27,10 @@ from .run import (
 )
 from . import versions as versions_mod
 
+# pgplot must run before tempo2/psrchive/dspsr: all three probe PGPLOT at
+# configure time (and silently disable graphics support when it is missing).
 ALL_STAGES = [
-    "preflight", "apt-deps", "python-venv", "deps", "tempo", "tempo2", "pgplot",
+    "preflight", "apt-deps", "python-venv", "deps", "tempo", "pgplot", "tempo2",
     "psrchive", "dspsr", "psrcat", "presto", "self-check",
 ]
 OPTIONAL_STAGES = {"tempo", "pgplot", "presto"}
@@ -1120,6 +1122,32 @@ class Engine:
                 log_warn(f"{name} probe failed")
             self._record_sc(name, v is not None, v or "", str(exe))
 
+        # PGPLOT itself + the pgplot-enabled tools of tempo2/psrchive/dspsr
+        pg = self.prefix / "pgplot"
+        pg_ok = self._pgplot_present() and (pg / "libexec/pgplot/grfont.dat").is_file()
+        pg_ver = ""
+        pc = pg / "lib/pkgconfig/pgplot.pc"
+        if pc.is_file():
+            m = re.search(r"^version=(.+)$", pc.read_text(encoding="utf-8", errors="replace"), re.M)
+            if m:
+                pg_ver = m.group(1).strip()
+        self._record_sc("pgplot", pg_ok, pg_ver, str(pg))
+        if not pg_ok:
+            log_warn(f"self-check: PGPLOT not found under {pg} (graphics tools not built)")
+        plug_dir = self.prefix / "tempo2/plugins"
+        pg_tools: list[tuple[str, Path, bool, str]] = []
+        for name, rel in (("psrchive(pgplot)", "psrchive/bin/psrplot"),
+                          ("dspsr(pgplot)", "dspsr/bin/searchplot")):
+            exe = self.prefix / rel
+            ok = exe.is_file() and os.access(exe, os.X_OK)
+            pg_tools.append((name, exe, ok, exe.name if ok else ""))
+        t2_ok = any(plug_dir.glob("plotMany_*.t2")) if plug_dir.is_dir() else False
+        pg_tools.append(("tempo2(pgplot)", plug_dir, t2_ok, "plotMany plugin" if t2_ok else ""))
+        for name, target, ok, ver in pg_tools:
+            if pg_ok and not ok:
+                log_warn(f"self-check: {name} missing at {target} (built without PGPLOT?)")
+            self._record_sc(name, ok, ver, str(target))
+
         # Python (pint + astropy)
         vpy = self.python_exe()
         if vpy.is_file():
@@ -1384,6 +1412,11 @@ class Engine:
             return name in self.only_list
         return name not in self.without_list
 
+    def _pgplot_present(self) -> bool:
+        """True when PGPLOT is installed in the prefix (mirrors recipes._pgplot_installed)."""
+        lib = self.prefix / "pgplot/lib"
+        return any((lib / n).exists() for n in ("libcpgplot.so", "libcpgplot.a"))
+
     def stage_spec(self, name: str) -> str:
         v = self.versions
         if name == "preflight":
@@ -1402,14 +1435,19 @@ class Engine:
         if name == "tempo":
             return f"tempo|v2|{v.get('TEMPO_URL')}|prefix={self.prefix}/tempo"
         if name == "tempo2":
-            return f"tempo2|v2|{v.get('TEMPO2_URL')}|{v.get('TEMPO2_MIRROR_URL', '')}|prefix={self.prefix}/tempo2"
+            # pgplot=... invalidates the marker so tempo2 is reconfigured when PGPLOT appears/disappears
+            return (f"tempo2|v3|{v.get('TEMPO2_URL')}|{v.get('TEMPO2_MIRROR_URL', '')}"
+                    f"|prefix={self.prefix}/tempo2|pgplot={int(self._pgplot_present())}")
         if name == "pgplot":
             return f"pgplot|v2|{v.get('PGPLOT_URL')}|ref={v.get('PGPLOT_REF', '')}"
         if name == "psrchive":
-            return f"psrchive|v2|{v.get('PSRCHIVE_URL')}|{v.get('PSRCHIVE_MIRROR_URL', '')}|prefix={self.prefix}/psrchive"
+            return (f"psrchive|v3|{v.get('PSRCHIVE_URL')}|{v.get('PSRCHIVE_MIRROR_URL', '')}"
+                    f"|prefix={self.prefix}/psrchive|pgplot={int(self._pgplot_present())}")
         if name == "dspsr":
             cuda = "yes" if Path("/usr/local/cuda").is_dir() else "no"
-            return f"dspsr|v2|{v.get('DSPSR_URL')}|{v.get('DSPSR_MIRROR_URL', '')}|backends={' '.join(recipes.DSPSR_BACKENDS)}|prefix={self.prefix}/dspsr|cuda={cuda}"
+            return (f"dspsr|v3|{v.get('DSPSR_URL')}|{v.get('DSPSR_MIRROR_URL', '')}"
+                    f"|backends={' '.join(recipes.DSPSR_BACKENDS)}|prefix={self.prefix}/dspsr"
+                    f"|cuda={cuda}|pgplot={int(self._pgplot_present())}")
         if name == "psrcat":
             return f"psrcat|v2|tarball={self.psrcat_tarball or '<auto>'}"
         if name == "presto":
