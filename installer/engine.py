@@ -1111,6 +1111,27 @@ class Engine:
         if not (self.prefix / "tempo2/clock").is_dir():
             log_warn(f"self-check: no clock/ under TEMPO2={self.prefix}/tempo2")
 
+        # classic tempo (optional): binary + $TEMPO/tempo.cfg + valid data paths
+        t_bin = self.prefix / "tempo/bin/tempo"
+        t_cfg = self.prefix / "tempo/tempo.cfg"
+        t_avail = t_bin.is_file() and os.access(t_bin, os.X_OK) and t_cfg.is_file()
+        t_ver = ""
+        if t_avail:
+            t_ver = self.probe(t_bin, ["-v"]) or ""
+            bad_paths: list[str] = []
+            for raw in t_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = raw.split()
+                if len(parts) >= 2 and parts[0].upper() in ("CLKDIR", "PARDIR", "EPHDIR", "OBSYS"):
+                    if not Path(parts[1]).exists():
+                        bad_paths.append(parts[1])
+            if bad_paths:
+                log_warn(f"self-check: tempo.cfg references missing paths: {', '.join(bad_paths)}")
+                t_avail = False
+        elif not (self.stack_dir / "tempo.skipped").is_file():
+            log_warn(f"self-check: tempo runtime incomplete under {self.prefix}/tempo "
+                     "(bin/tempo or tempo.cfg missing)")
+        self._record_sc("tempo", t_avail, t_ver, str(t_bin))
+
         # psrchive / dspsr / psrcat
         for name, exe, specs in [
             ("psrchive", self.prefix / "psrchive/bin/psrchive", ["--version", "-V"]),
@@ -1433,7 +1454,7 @@ class Engine:
         if name == "deps":
             return f"deps|v2|fftw={v.get('FFTW_VERSION')}|cfitsio={v.get('CFITSIO_VERSION')}|prefix={self.prefix}"
         if name == "tempo":
-            return f"tempo|v2|{v.get('TEMPO_URL')}|prefix={self.prefix}/tempo"
+            return f"tempo|v3|{v.get('TEMPO_URL')}|prefix={self.prefix}/tempo"
         if name == "tempo2":
             # pgplot=... invalidates the marker so tempo2 is reconfigured when PGPLOT appears/disappears
             return (f"tempo2|v3|{v.get('TEMPO2_URL')}|{v.get('TEMPO2_MIRROR_URL', '')}"

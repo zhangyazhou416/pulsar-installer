@@ -19,7 +19,7 @@
 |---|---|---|---|
 | fftw（单精度） | `fftw` | tarball（`FFTW_URL`，3.2.2） | |
 | cfitsio（reentrant） | `cfitsio` | tarball（`CFITSIO_URL`，3.49） | |
-| tempo | `tempo` | git | ✓（失败仅告警） |
+| tempo | `tempo` | git | ✓（失败仅告警；运行期数据与 `tempo.cfg` 安装到 `$PREFIX/tempo`，即 `$TEMPO`） |
 | tempo2 | `tempo2` | git `ipta/tempo2`（固定 commit） | |
 | pgplot | `pgplot` | git `djerius/pgplot-autotool`（固定 tag） | ✓（失败仅告警） |
 | psrchive | `psrchive` | git `gitlab.com/pulsar-astronomy/psrchive`（固定 commit；有 pgplot 时编译 psrplot/pav 等图形工具） | |
@@ -120,7 +120,7 @@ preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → [p
 | `apt-deps` | 用识别到的包管理器安装系统构建依赖（apt-get/dnf/yum/pacman/zypper）；仅在线，离线模式跳过 |
 | `python-venv` | 准备 Python 环境（`venv`/`system`/路径）并安装锁定的 `PY_*` 包 |
 | `deps` | 源码编译 fftw（单精度）和 cfitsio（reentrant） |
-| `tempo` | 可选的经典 tempo |
+| `tempo` | 可选的经典 tempo；把 `clock/`、`ephem/`、`tzpar/`、`obsys.dat`、`tempo.hlp` 和 `tempo.cfg`（路径改写为 `$PREFIX/tempo`）装到 `$PREFIX/tempo`，使 `$TEMPO` 指向完整运行期目录 |
 | `tempo2` | 先放 T2runtime（时钟/星历数据），再 `--enable-shared` 编译 tempo2；检测到 PGPLOT 时编译并安装 PGPLOT 插件（plk、plotMany、grTemplate 等） |
 | `pgplot` | 可选 PGPLOT（djerius/pgplot-autotool）；必须在 tempo2/psrchive/dspsr 之前，三者 configure 才能检测到 |
 | `psrchive` | psrchive（在线时自动初始化子模块）；检测到 PGPLOT 时编译 psrplot/pav 等图形工具 |
@@ -188,7 +188,7 @@ if [ -f "$HOME/Pulsar/env.sh" ]; then source "$HOME/Pulsar/env.sh"; fi
 - **Marker**：`$PREFIX/.stack/<stage>.done` 记录 `spec=<stage 输入 sha256>`、`ref=<解析后的 git SHA>` 和时间戳；两者都匹配才跳过。失败后重跑同一条命令即可继续。
 - **新鲜度**：marker 检查前会先 fetch 现有 git 仓库并更新 moving ref，因此 `HEAD`/`main`/`master` 能感知上游新提交；`versions.env` 中 pin 变化同样会使 marker 失效。
 - **Lockfile**：`$PREFIX/share/pulsar-stack/stack.lock` 记录生成器、prefix、`offline` 标志、各组件 URL/pin/resolved SHA（或版本号）以及 self-check 状态。
-- **Self-check** 会在任一上游 stage marker 变化时重跑，探测 `tempo2`、`psrchive`、`dspsr`、`psrcat`、`pgplot`（库 + `grfont.dat`）及其图形工具（`psrchive/bin/psrplot`、`dspsr/bin/searchplot`、tempo2 `plotMany_*.t2`）、所选 Python 中的 `astropy`/`pint`，以及可选的 `presto`。
+- **Self-check** 会在任一上游 stage marker 变化时重跑，探测 `tempo2`、`tempo`（二进制 + `$TEMPO/tempo.cfg` 且其中 `CLKDIR`/`EPHDIR`/`PARDIR`/`OBSYS` 路径存在）、`psrchive`、`dspsr`、`psrcat`、`pgplot`（库 + `grfont.dat`）及其图形工具（`psrchive/bin/psrplot`、`dspsr/bin/searchplot`、tempo2 `plotMany_*.t2`）、所选 Python 中的 `astropy`/`pint`，以及可选的 `presto`。
 
 ## 备注与排错
 
@@ -197,6 +197,7 @@ if [ -f "$HOME/Pulsar/env.sh" ]; then source "$HOME/Pulsar/env.sh"; fi
 - **psrcat**：在线时自动从 `PSRCAT_URL` 下载到 `$PREFIX/src/psrcat_pkg.tar.gz`；离线模式需要通过 `--psrcat-tarball` 或 `--tarball-dir` 提供本地包。
 - **uv / ensurepip**：Debian/Deepin 上 `python3 -m venv` 需要对应的 `python3.X-venv` 包；装 `uv` 可绕开（它自己创建 venv）。缺少 `ensurepip` 时安装器会给出明确提示。
 - **为何源码编译 fftw/cfitsio**：发行版的 `libfftw3-dev` 缺少 psrchive/dspsr 需要的单精度开发支持，`libcfitsio-dev` 非 reentrant，因此两者编译进 prefix。
+- **tempo 运行期配置**：上游 `make install` 只装 `tempo`/`print_resid` 两个二进制，且 configure 生成的 `tempo.cfg` 里是构建源码树（`@abs_top_srcdir@`）的绝对路径。因此安装器会把 `clock/`、`ephem/`、`tzpar/`、`obsys.dat`、`tempo.hlp` 复制到 `$PREFIX/tempo`，并生成 `$PREFIX/tempo/tempo.cfg`（`CLKDIR`/`PARDIR`/`EPHDIR`/`OBSYS` 指向 `$PREFIX/tempo`，对应 `export TEMPO=<prefix>/tempo` 的布局），使 `tempo` 不依赖 `$PREFIX/src` 即可运行。
 - **dspsr 细节**：写入 `backends.list`（28 个后端）、从 psrchive 的 `.build-commons/autoconf` 补齐缺失的 autoconf 宏（含 `pgplot.m4` 依赖的 `x11.m4`）、对 psrchive ≥ 2026-05 应用幂等的 API 兼容补丁；检测到 `/usr/local/cuda` 时自动启用 CUDA。
 - **PGPLOT 检测**：tempo2/psrchive/dspsr 使用 `SWIN_LIB_PGPLOT` 宏，只探测 `-I$PGPLOT_DIR` / `-L$PGPLOT_DIR`，而 `djerius/pgplot-autotool` 把头文件装在 `$PREFIX/pgplot/include/pgplot/cpgplot.h`、库装在 `$PREFIX/pgplot/lib`。因此安装器在 `CPPFLAGS` 中加入 `-I$PREFIX/pgplot/include/pgplot`、在 `LDFLAGS` 中加入 `-L$PREFIX/pgplot/lib`；若 pgplot 已安装但 configure 仍未检测到，tempo2/psrchive/dspsr stage 会直接报错，而不是静默地编出无图形支持的版本。stage marker 里包含 `pgplot=0/1`，所以之后补装 pgplot 再重跑会自动重新配置这三个组件。
 - **conda 干扰**：构建子进程的 `PATH` 会剥离 conda 目录，避免污染 `configure`（日志会说明剥离了哪些目录）。

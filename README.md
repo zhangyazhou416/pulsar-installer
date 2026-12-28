@@ -19,7 +19,7 @@ English | [简体中文](README.zh-CN.md)
 |---|---|---|---|
 | fftw (single precision) | `fftw` | tarball (`FFTW_URL`, 3.2.2) | |
 | cfitsio (reentrant) | `cfitsio` | tarball (`CFITSIO_URL`, 3.49) | |
-| tempo | `tempo` | git | ✓ (failure only warns) |
+| tempo | `tempo` | git | ✓ (failure only warns; runtime data + `tempo.cfg` installed into `$PREFIX/tempo` = `$TEMPO`) |
 | tempo2 | `tempo2` | git `ipta/tempo2` (commit pinned) | |
 | pgplot | `pgplot` | git `djerius/pgplot-autotool` (tag pinned) | ✓ (failure only warns) |
 | psrchive | `psrchive` | git `gitlab.com/pulsar-astronomy/psrchive` (commit pinned; PGPLOT graphics when pgplot is installed) | |
@@ -120,7 +120,7 @@ preflight → apt-deps → python-venv → deps(fftw+cfitsio) → [tempo] → [p
 | `apt-deps` | install system build deps using the detected package manager (apt-get/dnf/yum/pacman/zypper); online only, skipped in offline mode |
 | `python-venv` | set up the Python environment (`venv`/`system`/path) and install pinned `PY_*` packages |
 | `deps` | build fftw (float) and cfitsio (reentrant) from source |
-| `tempo` | optional classic tempo |
+| `tempo` | optional classic tempo; installs `clock/`, `ephem/`, `tzpar/`, `obsys.dat`, `tempo.hlp` and a `tempo.cfg` (paths rewritten to `$PREFIX/tempo`) into `$PREFIX/tempo` so `$TEMPO` is a complete runtime tree |
 | `tempo2` | T2runtime (clocks/ephemerides) + tempo2 with `--enable-shared`; builds/installs the PGPLOT plugins (plk, plotMany, grTemplate, ...) when PGPLOT is detected |
 | `pgplot` | optional PGPLOT (djerius/pgplot-autotool); must run before tempo2/psrchive/dspsr so their configure detects it |
 | `psrchive` | psrchive (submodules initialized automatically online); builds psrplot/pav/... when PGPLOT is detected |
@@ -188,7 +188,7 @@ Switching `--python-env` changes the stage spec, so `python-venv` re-runs automa
 - **Markers**: `$PREFIX/.stack/<stage>.done` stores `spec=<sha256 of stage inputs>`, `ref=<resolved git SHA>` and a timestamp. A stage is skipped only when both match. Re-run the same command to resume after a failure.
 - **Freshness**: before the marker check the installer fetches existing git checkouts and updates moving refs, so `HEAD`/`main`/`master` pins pick up new upstream commits; a changed pin in `versions.env` also invalidates the marker.
 - **Lockfile**: `$PREFIX/share/pulsar-stack/stack.lock` records generator, prefix, `offline` flag, per-component URL/pin/resolved SHA (or version) and self-check status.
-- **Self-check** re-runs whenever any upstream stage marker changed, and probes `tempo2`, `psrchive`, `dspsr`, `psrcat`, `pgplot` (library + `grfont.dat`) and its tool probes (`psrchive/bin/psrplot`, `dspsr/bin/searchplot`, tempo2 `plotMany_*.t2`), `astropy/pint` in the chosen Python and optional `presto`.
+- **Self-check** re-runs whenever any upstream stage marker changed, and probes `tempo2`, `tempo` (binary + `$TEMPO/tempo.cfg` with existing `CLKDIR`/`EPHDIR`/`PARDIR`/`OBSYS` paths), `psrchive`, `dspsr`, `psrcat`, `pgplot` (library + `grfont.dat`) and its tool probes (`psrchive/bin/psrplot`, `dspsr/bin/searchplot`, tempo2 `plotMany_*.t2`), `astropy/pint` in the chosen Python and optional `presto`.
 
 ## Notes and troubleshooting
 
@@ -197,6 +197,7 @@ Switching `--python-env` changes the stage spec, so `python-venv` re-runs automa
 - **psrcat**: downloaded automatically from `PSRCAT_URL` to `$PREFIX/src/psrcat_pkg.tar.gz`; offline mode needs a local package via `--psrcat-tarball` or `--tarball-dir`.
 - **uv / ensurepip**: on Debian/Deepin `python3 -m venv` requires the matching `python3.X-venv` package; installing `uv` avoids this (it creates venvs itself). The installer prints a clear hint when `ensurepip` is missing.
 - **Why source-build fftw/cfitsio**: the distro `libfftw3-dev` setup here lacks the single-precision/reentrant dev support needed by psrchive/dspsr, so both are built into the prefix.
+- **tempo runtime**: upstream `make install` only installs the `tempo`/`print_resid` binaries and its configure-generated `tempo.cfg` embeds source-tree (`@abs_top_srcdir@`) paths. The installer therefore copies `clock/`, `ephem/`, `tzpar/`, `obsys.dat` and `tempo.hlp` into `$PREFIX/tempo` and writes `$PREFIX/tempo/tempo.cfg` with `CLKDIR`/`PARDIR`/`EPHDIR`/`OBSYS` pointing at that prefix (matching the runtime layout `export TEMPO=<prefix>/tempo`), so `tempo` works independently of `$PREFIX/src`.
 - **dspsr specifics**: writes `backends.list` (28 backends), copies missing autoconf macros from psrchive's `.build-commons/autoconf` (including `x11.m4`, which `pgplot.m4` requires), applies idempotent API-compat patches for psrchive ≥ 2026-05, and enables CUDA automatically when `/usr/local/cuda` exists.
 - **PGPLOT detection**: tempo2/psrchive/dspsr use the `SWIN_LIB_PGPLOT` macro, which probes `-I$PGPLOT_DIR` / `-L$PGPLOT_DIR`, while `djerius/pgplot-autotool` installs headers as `$PREFIX/pgplot/include/pgplot/cpgplot.h` and libs in `$PREFIX/pgplot/lib`. The installer therefore passes `-I$PREFIX/pgplot/include/pgplot` in `CPPFLAGS` and `-L$PREFIX/pgplot/lib` in `LDFLAGS`; if PGPLOT is present but configure still fails to detect it, the tempo2/psrchive/dspsr stage aborts instead of silently building without graphics. The stage marker includes `pgplot=0/1`, so re-running after a later pgplot install automatically reconfigures those three components.
 - **conda pollution**: conda directories are stripped from `PATH` for build subprocesses so `configure` does not pick them up (the log notes what was stripped).
